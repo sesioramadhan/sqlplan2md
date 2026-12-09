@@ -1,0 +1,252 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>plan2md — Offline SQL + Execution Plan to Markdown</title>
+<style>
+/*FONTS*/
+:root{
+  --lav:#EFE9FF; --paper:#FBF9FF; --ink:#16112B; --ink-2:#4A4468; --line:#D9CFF5;
+  --pink:#FF5FA2; --pink-soft:#FFD9EC; --lime:#C6F432; --lime-soft:#DDF9A0;
+  --violet:#6C3CFF; --cyan:#5CE1E6;
+  --f-head:'Bricolage Grotesque','Segoe UI',system-ui,sans-serif;
+  --f-ui:'DM Sans','Segoe UI',system-ui,sans-serif;
+  --f-mono:'DM Mono',Consolas,'Cascadia Code',monospace;
+  --bw:2px; --sh:.3rem .3rem 0 var(--ink);
+}
+*{box-sizing:border-box}
+/* Height-driven scale: the smaller of width/height wins, so short windows shrink everything */
+html{font-size:clamp(11px,min(1.1vw,1.75vh),16px)}
+html,body{height:100%;margin:0;padding:0;overflow:hidden}
+body{background:var(--lav);color:var(--ink);font-family:var(--f-ui);font-size:1rem;line-height:1.45;display:flex;flex-direction:column}
+button,input,textarea{font-family:inherit;color:inherit}
+:focus-visible{outline:3px solid var(--violet);outline-offset:2px}
+
+.wrap{flex:1;min-height:0;width:100%;max-width:1800px;margin:0 auto;
+  padding:clamp(.6rem,2.2vh,1.5rem) clamp(.8rem,2.4vw,2rem);
+  display:flex;flex-direction:column;gap:clamp(.55rem,1.9vh,1.1rem);overflow:auto}
+.wrap>*{flex:none}
+
+/* Header */
+header{display:flex;align-items:center;justify-content:space-between;gap:1rem;flex-wrap:wrap}
+.brand{display:flex;align-items:center;gap:1.1rem;min-width:0}
+.logo-tile{width:3.5rem;height:3.5rem;flex:none;border-radius:1.1rem;background:var(--lime);border:var(--bw) solid var(--ink);
+  box-shadow:.2rem .2rem 0 var(--ink);display:flex;align-items:center;justify-content:center;transform:rotate(-6deg)}
+.brand h1{margin:0;display:flex;align-items:center;gap:.8rem;font:800 2.3rem/1 var(--f-head);letter-spacing:-.03em}
+.brand p{margin:.5rem 0 0;font-weight:500;font-size:.93rem;color:var(--ink-2)}
+.brand code{font-family:var(--f-mono);font-size:.86rem;color:var(--ink)}
+.ext-pill{font:500 .8rem/1 var(--f-mono);padding:.3rem .6rem;border-radius:999px;background:#fff;border:1.5px solid var(--ink);color:var(--ink);letter-spacing:0}
+.brand h1 .ext-pill{background:var(--ink);color:var(--lime);border-color:var(--ink);font-size:.85rem;padding:.4rem .7rem}
+.badge{display:inline-flex;align-items:center;gap:.5rem;height:2.5rem;padding:0 1.1rem;border-radius:999px;background:var(--cyan);
+  border:var(--bw) solid var(--ink);box-shadow:.2rem .2rem 0 var(--ink);font-weight:700;font-size:.86rem;white-space:nowrap}
+.badge .dot{width:.55rem;height:.55rem;border-radius:50%;background:var(--ink)}
+
+/* Alert */
+.alert{display:none;padding:.6rem 1rem;border-radius:1rem;border:var(--bw) solid var(--ink);font-weight:600;font-size:.93rem}
+.alert.show{display:block}
+.alert.err{background:#FFC9D4}
+.alert.warn{background:#FFF1A8}
+
+/* Input cards */
+.grid-2{display:grid;grid-template-columns:1fr 1fr;gap:clamp(.8rem,1.8vw,1.4rem);
+  flex:0 1 clamp(9.5rem,25vh,14rem);min-height:8rem}
+.slot{border:var(--bw) solid var(--ink);border-radius:1.4rem;box-shadow:var(--sh);padding:clamp(.55rem,1.6vh,1rem) clamp(.8rem,1.3vw,1.2rem);
+  display:flex;flex-direction:column;gap:clamp(.4rem,1.2vh,.75rem);min-height:0;transition:background .15s,transform .15s}
+#sqlSlot{background:var(--pink-soft)}
+#xmlSlot{background:var(--lime-soft)}
+.slot.dragover{background:#fff;transform:translate(-.1rem,-.1rem)}
+.slot-head{display:flex;align-items:center;justify-content:space-between;gap:.6rem;flex:none}
+.slot-title{display:flex;align-items:center;gap:.6rem;font:800 1.15rem/1 var(--f-head);white-space:nowrap}
+.step{width:1.8rem;height:1.8rem;border-radius:50%;border:var(--bw) solid var(--ink);display:inline-flex;align-items:center;justify-content:center;font:800 .85rem/1 var(--f-head)}
+#sqlSlot .step{background:var(--pink)}
+#xmlSlot .step{background:var(--violet);color:#fff}
+.slot-actions{display:flex;gap:.5rem;align-items:center}
+
+button{cursor:pointer}
+button.sm,.btn-group button{font:700 .86rem/1 var(--f-ui);height:2.35rem;padding:0 1rem;border-radius:999px;border:var(--bw) solid var(--ink);
+  background:#fff;box-shadow:.2rem .2rem 0 var(--ink);display:inline-flex;align-items:center;gap:.45rem;white-space:nowrap}
+button.sm{height:2.1rem;padding:0 .9rem;font-size:.8rem}
+button.sm:hover,.btn-group button:hover:not(:disabled){transform:translate(-1px,-1px);box-shadow:.26rem .26rem 0 var(--ink)}
+button.danger-txt{background:#FFC9D4}
+.btn-group button.primary{background:var(--violet);color:#fff}
+.btn-group button:disabled{opacity:.5;cursor:default;box-shadow:none}
+
+.slot-body{flex:1;min-height:0;display:flex;align-items:center;justify-content:center;gap:1rem;text-align:left;
+  border:var(--bw) dashed var(--ink);border-radius:1.1rem;padding:.4rem 1rem;cursor:pointer;transition:background .15s}
+.slot-body:hover{background:#fff}
+.slot.loaded .slot-body{background:#fff;border-style:solid}
+.slot-body svg{flex:none;width:2rem;height:2rem}
+.slot-text{min-width:0}
+.slot-body strong{font-weight:700}
+.slot-body .t1{font-weight:700;font-size:1rem}
+.slot-meta{font:500 .8rem/1.35 var(--f-mono);color:var(--ink-2);margin-top:.25rem;word-break:break-all}
+.paste-box{display:none;flex:1;min-height:0;width:100%;resize:none;font:400 .86rem/1.45 var(--f-mono);padding:.6rem .8rem;
+  border:var(--bw) solid var(--ink);border-radius:1.1rem;background:#fff}
+.paste-box.open{display:block}
+.slot:has(.paste-box.open) .slot-body{display:none}
+
+/* Toolbar */
+.toolbar{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:.6rem 1.4rem;
+  background:#fff;border:var(--bw) solid var(--ink);border-radius:999px;padding:.45rem .55rem .45rem 1.4rem}
+.opts{display:flex;align-items:center;flex-wrap:wrap;gap:.5rem 1.6rem}
+.opts label{display:inline-flex;align-items:center;gap:.55rem;font-weight:600;font-size:.93rem;cursor:pointer}
+.opts input[type=checkbox]{width:1.15rem;height:1.15rem;margin:0;accent-color:var(--violet)}
+.opts input[type=number]{width:5.6rem;height:2.1rem;padding:0 .8rem;border:var(--bw) solid var(--ink);border-radius:999px;background:var(--lav);font:500 .86rem var(--f-mono)}
+.fmt-toggle{display:inline-flex;background:var(--lav);border:var(--bw) solid var(--ink);border-radius:999px;padding:2px;gap:2px}
+.fmt-btn{font:700 .8rem/1 var(--f-ui);height:1.9rem;padding:0 .8rem;border:0;border-radius:999px;background:transparent;color:var(--ink-2);white-space:nowrap}
+.fmt-btn.active{background:var(--ink);color:var(--lime)}
+.btn-group{display:flex;gap:.7rem;flex-wrap:wrap}
+
+/* Output */
+.output-card{flex:1 1 0;min-height:7rem;background:var(--paper);border:var(--bw) solid var(--ink);border-radius:1.4rem;box-shadow:var(--sh);
+  display:flex;flex-direction:column;overflow:hidden;margin-right:.3rem;margin-bottom:.3rem}
+.output-bar{flex:none;display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:.5rem 1rem;
+  padding:clamp(.3rem,.9vh,.6rem) .8rem;border-bottom:var(--bw) solid var(--line)}
+.tabs{display:flex;gap:.4rem}
+.tab{font:600 .86rem/1 var(--f-ui);height:2.1rem;padding:0 1rem;border:0;border-radius:999px;background:transparent;color:var(--ink-2)}
+.tab.active{background:var(--lime);color:var(--ink);font-weight:700}
+.stats{display:flex;flex-wrap:wrap;gap:.2rem 1.1rem;font:500 .8rem/1.3 var(--f-mono);color:var(--ink-2)}
+.stats strong{color:var(--ink)}
+#rawOut{flex:1;min-height:0;width:100%;resize:none;border:0;outline:0;background-color:transparent;
+  font:400 .86rem/1.7 var(--f-mono);color:var(--ink);padding:.9rem 1.2rem .9rem 3.6rem;white-space:pre;overflow:auto;
+  background-image:linear-gradient(to right,#F3EEFF 0,#F3EEFF 2.9rem,var(--line) 2.9rem,var(--line) calc(2.9rem + 2px),transparent calc(2.9rem + 2px));
+  background-attachment:local}
+#rawOut::placeholder{color:var(--ink-2);opacity:.85}
+#previewOut{display:none;flex:1;min-height:0;overflow:auto;padding:1rem 1.4rem;font-size:.93rem;line-height:1.55}
+#previewOut h1{font:800 1.5rem/1.2 var(--f-head);margin:0 0 .6rem;padding-bottom:.4rem;border-bottom:var(--bw) solid var(--line)}
+#previewOut h2{font:800 1.25rem/1.25 var(--f-head);margin:1.3rem 0 .5rem}
+#previewOut h3{font:700 1.05rem/1.3 var(--f-head);margin:1rem 0 .4rem;color:var(--violet)}
+#previewOut p{margin:.4rem 0}
+#previewOut hr{border:0;border-top:var(--bw) solid var(--line);margin:1.1rem 0}
+#previewOut blockquote{margin:.6rem 0;padding:.4rem .9rem;background:#F3EEFF;border-radius:.8rem;border:1.5px solid var(--line);color:var(--ink-2)}
+#previewOut pre{background:var(--ink);color:#EFE9FF;padding:.8rem 1rem;border-radius:1rem;overflow:auto;font:400 .83rem/1.5 var(--f-mono)}
+#previewOut code{font-family:var(--f-mono);font-size:.86em;background:#F3EEFF;padding:.05rem .35rem;border-radius:.4rem}
+#previewOut pre code{background:transparent;padding:0}
+#previewOut table{border-collapse:collapse;width:100%;margin:.6rem 0;font-size:.86rem}
+#previewOut th,#previewOut td{border:1.5px solid var(--line);padding:.35rem .6rem;text-align:left}
+#previewOut th{background:#F3EEFF;font-weight:700}
+#previewOut ul{margin:.4rem 0;padding-left:1.4rem}
+#previewOut li{margin:.15rem 0}
+
+/* Responsive: narrow */
+@media (max-width:780px){
+  .grid-2{grid-template-columns:1fr;flex-basis:auto;flex-shrink:0;min-height:0}
+  .grid-2 .slot{min-height:8.5rem}
+  .toolbar{border-radius:1.4rem}
+}
+/* Responsive: short windows */
+@media (max-height:720px){
+  .brand p{display:none}
+  .badge{height:2.1rem}
+  .logo-tile{width:2.9rem;height:2.9rem}
+}
+@media (max-height:600px){
+  .badge,.slot-head .ext-pill,.slot-body svg{display:none}
+  .slot-meta{display:none}
+  .brand h1{font-size:1.9rem}
+}
+@media (max-height:480px){
+  .logo-tile{display:none}
+  .toolbar .opts{display:none}
+}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div class="brand">
+      <div class="logo-tile" aria-hidden="true">
+        <svg viewBox="0 0 24 24" width="26" height="26" fill="none" stroke="#16112B" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/><path d="M9 13h6M9 17h4"/></svg>
+      </div>
+      <div>
+        <h1>plan2md <span class="ext-pill">SQL + XML → MD</span></h1>
+        <p>Combine a <code>.sql</code> query and SQL Server <code>.sqlplan</code> / <code>.xml</code> execution plan into one concise tuning packet.</p>
+      </div>
+    </div>
+    <div class="badge" title="No network calls. All parsing runs locally inside your browser.">
+      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="5" y="11" width="14" height="9" rx="2"/><path d="M8 11V8a4 4 0 018 0v3"/></svg>
+      100% offline · local only
+    </div>
+  </header>
+
+  <div id="alertBox" class="alert"></div>
+
+  <div class="grid-2">
+    <!-- Slot 1: SQL -->
+    <div id="sqlSlot" class="slot">
+      <div class="slot-head">
+        <div class="slot-title"><span class="step">1</span> SQL Query <span class="ext-pill">.sql</span></div>
+        <div class="slot-actions">
+          <button type="button" class="sm" id="sqlPasteToggle">Paste SQL</button>
+          <button type="button" class="sm danger-txt" id="sqlClear" style="display:none;">Clear</button>
+        </div>
+      </div>
+      <div class="slot-body" id="sqlDrop">
+        <svg viewBox="0 0 24 24" fill="none" stroke="#16112B" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 16V4M7 9l5-5 5 5"/><path d="M4 16v3a1 1 0 001 1h14a1 1 0 001-1v-3"/></svg>
+        <div class="slot-text">
+          <div class="t1">Drop <strong>.sql</strong> file here or <strong>click to browse</strong></div>
+          <div class="slot-meta" id="sqlMeta">Optional — tip: you can drop both .sql and .xml/.sqlplan together</div>
+        </div>
+      </div>
+      <input type="file" id="sqlInput" accept=".sql,.txt" hidden>
+      <textarea id="sqlPaste" class="paste-box" placeholder="Paste raw T-SQL here..."></textarea>
+    </div>
+
+    <!-- Slot 2: XML / SQLPLAN -->
+    <div id="xmlSlot" class="slot">
+      <div class="slot-head">
+        <div class="slot-title"><span class="step">2</span> Execution Plan <span class="ext-pill">.sqlplan / .xml</span></div>
+        <div class="slot-actions">
+          <button type="button" class="sm" id="xmlPasteToggle">Paste XML</button>
+          <button type="button" class="sm danger-txt" id="xmlClear" style="display:none;">Clear</button>
+        </div>
+      </div>
+      <div class="slot-body" id="xmlDrop">
+        <svg viewBox="0 0 24 24" fill="none" stroke="#16112B" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 16V4M7 9l5-5 5 5"/><path d="M4 16v3a1 1 0 001 1h14a1 1 0 001-1v-3"/></svg>
+        <div class="slot-text">
+          <div class="t1">Drop <strong>.sqlplan / .xml</strong> here or <strong>click to browse</strong></div>
+          <div class="slot-meta" id="xmlMeta">Supports Actual &amp; Estimated plans (UTF-8 / UTF-16 SSMS default)</div>
+        </div>
+      </div>
+      <input type="file" id="xmlInput" accept=".sqlplan,.xml" hidden>
+      <textarea id="xmlPaste" class="paste-box" placeholder="Paste ShowPlan XML here..."></textarea>
+    </div>
+  </div>
+
+  <div class="toolbar">
+    <div class="opts">
+      <div class="fmt-toggle" role="group" aria-label="Output Format">
+        <button type="button" class="fmt-btn active" id="fmtMd" data-fmt="md">Markdown (Human)</button>
+        <button type="button" class="fmt-btn" id="fmtYaml" data-fmt="yaml">YAML (LLM)</button>
+      </div>
+      <label title="Redact database names as first 3 chars + Redacted (e.g. [itgr] -> [itgRedacted]).">
+        <input type="checkbox" id="optRedactDb" checked> Redact DB names
+      </label>
+      <label title="Include full XML StatementText in Appendix even when a .sql file is also uploaded.">
+        <input type="checkbox" id="optKeepPlanSql"> Include XML StatementText
+      </label>
+    </div>
+    <div class="btn-group">
+      <button type="button" id="btnClearAll">Reset</button>
+      <button type="button" id="btnCopy" disabled>Copy Markdown</button>
+      <button type="button" id="btnDownload" class="primary" disabled>Download .md</button>
+    </div>
+  </div>
+
+  <div class="output-card">
+    <div class="output-bar">
+      <div class="tabs">
+        <button type="button" class="tab active" id="tabRaw">Raw Markdown</button>
+        <button type="button" class="tab" id="tabPreview">Readable Preview</button>
+      </div>
+      <div class="stats" id="statsBar">Upload a .sql and/or .sqlplan/.xml file to generate Markdown.</div>
+    </div>
+    <textarea id="rawOut" readonly placeholder="Your concise SQL tuning packet will appear here..."></textarea>
+    <div id="previewOut"></div>
+  </div>
+</div>
+
+<!--SCRIPT-->
+</body>
+</html>

@@ -1,0 +1,2864 @@
+<script>
+(function () {
+  "use strict";
+
+  // ───────────────────────── State ─────────────────────────
+  const state = {
+    sql: null, // { name, text, bytes }
+    xml: null, // { name, text, bytes }
+    fmt: "md", // "md" | "yaml"
+    md: "",
+    outName: "tuning_packet.md",
+  };
+
+  // ───────────────────────── Helpers ─────────────────────────
+  function num(x) {
+    if (x === null || x === undefined || Number.isNaN(x)) return "-";
+    if (Math.abs(x) >= 100 || x === Math.trunc(x)) {
+      return Math.round(x).toLocaleString("en-US");
+    }
+    return Number(x.toPrecision(3)).toString();
+  }
+
+  function fmtCost(x) {
+    if (x === null || x === undefined || Number.isNaN(x)) return "-";
+    if (x >= 100) return x.toLocaleString("en-US", { minimumFractionDigits: 1, maximumFractionDigits: 1 });
+    if (x >= 1) return x.toFixed(2);
+    return Number(x.toPrecision(3)).toString();
+  }
+
+  function fmtRatio(r) {
+    if (r === null || r === undefined || Number.isNaN(r)) return "?";
+    if (r >= 100) return Math.round(r).toLocaleString("en-US");
+    return Number(r.toFixed(1)).toString();
+  }
+
+  function kbToMb(kb) {
+    return kb >= 1024
+      ? (kb / 1024).toLocaleString("en-US", { minimumFractionDigits: 1, maximumFractionDigits: 1 }) + " MB"
+      : Math.round(kb).toLocaleString("en-US") + " KB";
+  }
+
+  function pagesToMb(pg) {
+    return ((pg * 8) / 1024).toLocaleString("en-US", { minimumFractionDigits: 1, maximumFractionDigits: 1 }) + " MB";
+  }
+
+  function formatBytes(b) {
+    if (b >= 1024 * 1024) return (b / (1024 * 1024)).toFixed(2) + " MB";
+    if (b >= 1024) return (b / 1024).toFixed(1) + " KB";
+    return b + " B";
+  }
+
+  function flatText(s) {
+    return String(s || "").replace(/\s+/g, " ").trim();
+  }
+
+  function cell(s) {
+    return flatText(s).replace(/\|/g, "\\|");
+  }
+
+  function fl(el, attr, def = 0) {
+    const v = el ? el.getAttribute(attr) : null;
+    if (v === null || v === "") return def;
+    const n = parseFloat(v);
+    return Number.isNaN(n) ? def : n;
+  }
+
+  function flOpt(el, attr) {
+    const v = el ? el.getAttribute(attr) : null;
+    if (v === null || v === "") return null;
+    const n = parseFloat(v);
+    return Number.isNaN(n) ? null : n;
+  }
+
+  function tag(el) {
+    return el.localName || (el.tagName ? el.tagName.split(":").pop() : "");
+  }
+
+  function kids(el, name) {
+    const out = [];
+    for (let i = 0; i < el.children.length; i++) {
+      if (tag(el.children[i]) === name) out.push(el.children[i]);
+    }
+    return out;
+  }
+
+  function kid(el, name) {
+    for (let i = 0; i < el.children.length; i++) {
+      if (tag(el.children[i]) === name) return el.children[i];
+    }
+    return null;
+  }
+
+  function walkNoNestedRelOp(el, cb) {
+    for (let i = 0; i < el.children.length; i++) {
+      const c = el.children[i];
+      cb(c);
+      if (tag(c) !== "RelOp") {
+        walkNoNestedRelOp(c, cb);
+      }
+    }
+  }
+
+  function decodeBuffer(buf) {
+    const b = new Uint8Array(buf);
+    let text = "";
+    if (b.length >= 3 && b[0] === 0xef && b[1] === 0xbb && b[2] === 0xbf) {
+      text = new TextDecoder("utf-8").decode(b.subarray(3));
+    } else if (b.length >= 2 && b[0] === 0xff && b[1] === 0xfe) {
+      text = new TextDecoder("utf-16le").decode(b.subarray(2));
+    } else if (b.length >= 2 && b[0] === 0xfe && b[1] === 0xff) {
+      text = new TextDecoder("utf-16be").decode(b.subarray(2));
+    } else if (b.length >= 4 && b[1] === 0x00 && b[3] === 0x00) {
+      text = new TextDecoder("utf-16le").decode(b);
+    } else if (b.length >= 4 && b[0] === 0x00 && b[2] === 0x00) {
+      text = new TextDecoder("utf-16be").decode(b);
+    } else {
+      try {
+        text = new TextDecoder("utf-8", { fatal: true }).decode(b);
+      } catch (_) {
+        text = new TextDecoder("windows-1252").decode(b);
+      }
+    }
+    return text.replace(/^\uFEFF/, "");
+  }
+
+  function stripExt(name) {
+    return name.replace(/\.[^.]+$/, "") || "query";
+  }
+
+  function uniqueList(arr) {
+    return Array.from(new Set(arr));
+  }
+
+  function stripBrackets(s) {
+    return (s || "").replace(/^\[|\]$/g, "");
+  }
+
+  // ───────────────────────── T3 Density: Expression & Object Normalizer ─────────────────────────
+  function cleanExpr(expr) {
+    let s = flatText(expr);
+    if (!s) return "";
+    // Collapse verbose ShowPlan alias refs: [db].[dbo].[Table].[Col] as [p].[Col] -> p.Col
+    s = s.replace(/(?:\[[^\]]+\]\.){1,3}\[[^\]]+\]\s+as\s+\[([^\]]+)\]\.\[([^\]]+)\]/gi, "$1.$2");
+    // Strip [<db>].[dbo]. and [dbo]. prefixes
+    s = s.replace(/\[[^\]]+\]\.\[dbo\]\./gi, "");
+    s = s.replace(/\[dbo\]\./gi, "");
+    s = s.replace(/\b[A-Za-z_][\w$]*\.dbo\./gi, "");
+    s = s.replace(/\bdbo\./gi, "");
+    // Unbracket simple SQL identifiers (keep special names like <Name of Missing Index, sysname,> intact)
+    s = s.replace(/\[([A-Za-z_@#][\w@#$]*)\]/g, "$1");
+    return s;
+  }
+
+  function cleanObjectParts(schema, table, index, alias) {
+    const sch = stripBrackets(schema);
+    const tbl = stripBrackets(table);
+    const idx = stripBrackets(index);
+    const al = stripBrackets(alias);
+    const parts = [];
+    if (sch && sch.toLowerCase() !== "dbo") parts.push(sch);
+    if (tbl) parts.push(tbl);
+    if (idx) parts.push(idx);
+    let out = parts.join(".");
+    if (al) out += ` AS ${al}`;
+    return out;
+  }
+
+  function baseTableOf(objStr) {
+    return objStr.split(" AS ")[0];
+  }
+
+  // ───────────────────────── SQL Clause Extractors (G1 Scoped Regexes) ─────────────────────────
+  const SQL_PATTERNS = [
+    ["SELECT *", /\bSELECT\s+(?:TOP\s+\d+\s+)?(?:DISTINCT\s+)?(?:\w+\.)?\*/gi],
+    ["NOLOCK", /\b(?:WITH\s*\(\s*NOLOCK\s*\)|NOLOCK)\b/gi],
+    ["FORMAT()", /\bFORMAT\s*\(/gi],
+    ["Leading wildcard LIKE", /\bLIKE\s+N?'%/gi],
+    ["CURSOR", /\bDECLARE\s+\w+\s+CURSOR\b/gi],
+    ["Dynamic SQL (EXEC/sp_executesql)", /\b(?:sp_executesql|EXEC(?:UTE)?\s*\()/gi],
+    ["Query/Index Hint", /\b(?:OPTION\s*\(|FORCESEEK|FORCESCAN|INDEX\s*\(|LOOP\s+JOIN|HASH\s+JOIN|MERGE\s+JOIN)\b/gi],
+  ];
+
+  function stripSqlComments(sql) {
+    return String(sql || "").replace(/\/\*[\s\S]*?\*\//g, " ").replace(/--[^\r\n]*/g, " ");
+  }
+
+  function stripSqlStringsAndComments(sql) {
+    let s = stripSqlComments(sql);
+    s = s.replace(/N?'(?:''|[^'])*'/g, "''");
+    return s;
+  }
+
+  function cleanSqlText(sql) {
+    return String(sql || "")
+      .replace(/\r\n/g, "\n")
+      .replace(/\r/g, "\n")
+      .split("\n")
+      .map((ln) => ln.replace(/[ \t]+$/, ""))
+      .join("\n")
+      .trim()
+      .replace(/\n{3,}/g, "\n\n");
+  }
+
+  function extractSqlVars(sql) {
+    const clean = stripSqlStringsAndComments(sql);
+    const out = [];
+    const seen = new Set();
+    for (const m of clean.matchAll(/(?<![@\w])@([A-Za-z_]\w*)/g)) {
+      const name = "@" + m[1];
+      const k = name.toLowerCase();
+      if (!seen.has(k)) {
+        seen.add(k);
+        out.push(name);
+      }
+    }
+    return out;
+  }
+
+  // G1: Extract ONLY WHERE, HAVING, and JOIN ... ON clauses (paren-aware; SELECT & ORDER BY strictly excluded)
+  function scanClauseBody(sql, startIdx) {
+    const stopRe = /^(?:GROUP\s+BY\b|ORDER\s+BY\b|HAVING\b|UNION\b|EXCEPT\b|INTERSECT\b|OPTION\s*\(|OFFSET\b|FETCH\b|SELECT\b|LEFT\s+(?:OUTER\s+)?JOIN\b|RIGHT\s+(?:OUTER\s+)?JOIN\b|INNER\s+JOIN\b|FULL\s+(?:OUTER\s+)?JOIN\b|CROSS\s+(?:JOIN|APPLY)\b|OUTER\s+APPLY\b|JOIN\b|WHERE\b)/i;
+    let depth = 0;
+    let i = startIdx;
+    while (i < sql.length) {
+      const ch = sql[i];
+      if (ch === "(") { depth++; i++; continue; }
+      if (ch === ")") {
+        if (depth === 0) break;
+        depth--;
+        i++;
+        continue;
+      }
+      if (ch === ";" && depth === 0) break;
+      if (depth === 0 && (i === startIdx || !/\w/.test(sql[i - 1]))) {
+        if (stopRe.test(sql.slice(i, i + 24))) break;
+      }
+      i++;
+    }
+    return flatText(sql.slice(startIdx, i));
+  }
+
+  function extractFilterJoinClauses(cleanSql) {
+    const slices = [];
+    const whereRx = /\b(WHERE|HAVING)\b/gi;
+    let m;
+    while ((m = whereRx.exec(cleanSql)) !== null) {
+      const body = scanClauseBody(cleanSql, m.index + m[0].length);
+      if (body) slices.push({ kind: m[1].toUpperCase(), text: body });
+    }
+    const joinOnRx = /\bJOIN\b[^;\r\n]*?\bON\b/gi;
+    while ((m = joinOnRx.exec(cleanSql)) !== null) {
+      const body = scanClauseBody(cleanSql, m.index + m[0].length);
+      if (body) slices.push({ kind: "JOIN ON", text: body });
+    }
+    return slices;
+  }
+
+  // Paren-aware ORDER BY clause extractor (v4.1: handles CASE/ISNULL/CAST parens inside ORDER BY)
+  function scanOrderByBody(sql, startIdx) {
+    const stopRe = /^(?:OFFSET\b|FETCH\b|OPTION\s*\(|FOR\s+(?:XML|JSON|BROWSE)\b|UNION\b|EXCEPT\b|INTERSECT\b)/i;
+    let depth = 0;
+    let i = startIdx;
+    while (i < sql.length) {
+      const ch = sql[i];
+      if (ch === "(") { depth++; i++; continue; }
+      if (ch === ")") {
+        if (depth === 0) break;
+        depth--;
+        i++;
+        continue;
+      }
+      if (ch === ";" && depth === 0) break;
+      if (depth === 0 && (i === startIdx || !/\w/.test(sql[i - 1]))) {
+        if (stopRe.test(sql.slice(i, i + 20))) break;
+      }
+      i++;
+    }
+    return flatText(sql.slice(startIdx, i));
+  }
+
+  function extractOrderByClauses(cleanSql) {
+    const out = [];
+    const rx = /\bORDER\s+BY\b/gi;
+    let m;
+    while ((m = rx.exec(cleanSql)) !== null) {
+      const t = scanOrderByBody(cleanSql, m.index + m[0].length);
+      if (t) out.push(t);
+    }
+    return out;
+  }
+
+  function analyzeSql(sqlText) {
+    const noCmt = stripSqlComments(sqlText);
+    const noStr = stripSqlStringsAndComments(sqlText);
+    const lines = sqlText ? sqlText.split("\n").length : 0;
+    const goMatches = noCmt.match(/^\s*GO\b/gim);
+    const batches = (goMatches ? goMatches.length : 0) + 1;
+
+    const cteSkip = new Set(["NOLOCK", "READUNCOMMITTED", "UPDLOCK", "HOLDLOCK"]);
+    const ctes = [];
+    const cteRx = /(?:\bWITH|,)\s*\[?(\w+)\]?\s*(?:\([^)]*\))?\s+AS\s*\(/gi;
+    let m;
+    while ((m = cteRx.exec(noStr)) !== null) {
+      if (!cteSkip.has(m[1].toUpperCase()) && !ctes.includes(m[1])) ctes.push(m[1]);
+    }
+
+    const tempTables = uniqueList(
+      Array.from(noStr.matchAll(/(?:^|[^#])(#{1,2}[A-Za-z_]\w*)/g), (x) => x[1])
+    );
+
+    const tableVars = uniqueList(
+      Array.from(noStr.matchAll(/\bDECLARE\s+(@\w+)\s+TABLE\b/gi), (x) => x[1])
+    );
+
+    const params = [];
+    const seenParams = new Set();
+    const declRx = /\bDECLARE\s+(@\w+)\s+(?!TABLE\b)(\w+(?:\s*\([^)]+\))?)(?:\s*=\s*([^;,\r\n]+))?/gi;
+    for (const pm of noCmt.matchAll(declRx)) {
+      const key = pm[1].toLowerCase();
+      if (!seenParams.has(key)) {
+        seenParams.add(key);
+        params.push({
+          name: pm[1],
+          type: flatText(pm[2]),
+          value: pm[3] ? flatText(pm[3]) : null,
+        });
+      }
+    }
+    const setVals = new Map();
+    for (const sm of noCmt.matchAll(/\bSET\s+(@\w+)\s*=\s*([^;\r\n]+)/gi)) {
+      const key = sm[1].toLowerCase();
+      if (!setVals.has(key)) setVals.set(key, flatText(sm[2]));
+    }
+    for (const p of params) {
+      if (!p.value && setVals.has(p.name.toLowerCase())) {
+        p.value = setVals.get(p.name.toLowerCase());
+      }
+    }
+
+    const referencedVars = extractSqlVars(sqlText);
+
+    const skipKw = new Set([
+      "SELECT", "SET", "VALUES", "WHERE", "ON", "AS",
+      "INNER", "LEFT", "RIGHT", "FULL", "CROSS", "OUTER", "APPLY"
+    ]);
+    const cteSet = new Set(ctes.map((c) => c.toLowerCase()));
+    const objects = [];
+    const objRx = /\b(?:FROM|JOIN|INTO|UPDATE)\s+((?:\[?\w+\]?\.)?(?:\[?\w+\]?\.)?\[?[A-Za-z_#][\w#]*\]?)/gi;
+    while ((m = objRx.exec(noStr)) !== null) {
+      const clean = m[1].replace(/\[|\]/g, "");
+      if (!skipKw.has(clean.toUpperCase()) && !cteSet.has(clean.toLowerCase()) && !objects.includes(clean)) {
+        objects.push(clean);
+      }
+    }
+
+    const signals = [];
+    for (const [label, rx] of SQL_PATTERNS) {
+      const hits = noCmt.match(rx);
+      if (hits && hits.length) {
+        signals.push(hits.length > 1 ? `${label} (${hits.length}×)` : label);
+      }
+    }
+
+    return {
+      cleaned: cleanSqlText(sqlText),
+      lines,
+      chars: sqlText.length,
+      batches,
+      ctes,
+      tempTables,
+      tableVars,
+      params,
+      referencedVars,
+      objects,
+      signals,
+    };
+  }
+
+  function looksTruncatedSql(txt) {
+    const t = String(txt || "").trim();
+    if (!t) return true;
+    if (/(?:\.\.\.|…)\s*$/.test(t)) return true;
+    let parens = 0, quotes = 0;
+    for (let i = 0; i < t.length; i++) {
+      const ch = t[i];
+      if (ch === "'") quotes++;
+      else if (quotes % 2 === 0) {
+        if (ch === "(") parens++;
+        else if (ch === ")") parens--;
+      }
+    }
+    return parens > 0 || quotes % 2 !== 0;
+  }
+
+  // ───────────────────────── ShowPlan XML Parser ─────────────────────────
+  const OP_SKIP = new Set([
+    "OutputList", "Warnings", "MemoryFractions", "RunTimeInformation",
+    "RunTimeStatistics", "InternalInfo", "DefinedValues"
+  ]);
+  const PRED_TAGS = new Set(["Predicate", "Residual", "ProbeResidual", "PassThru", "StartupExpression"]);
+
+function warningConsequence(kind, f6bSet) {
+    const k = String(kind || "");
+    if (f6bSet && f6bSet.has(k)) {
+      return "Cardinality estimate only (select-list convert) — cosmetic.";
+    }
+    if (k.startsWith("PlanAffectingConvert")) {
+      if (!/Seek\s*Plan/i.test(k)) {
+        return "Cardinality estimate only (select-list convert) — cosmetic.";
+      }
+      return "Blocks index seek (forces scan/residual filter)";
+    }
+    if (k.includes("CONVERT_IMPLICIT")) {
+      return "Blocks index seek or skews CE (forces scan/residual filter)";
+    }
+    if (k.startsWith("SpillToTempDb") || k.startsWith("SortSpillDetails") || k.startsWith("HashSpillDetails")) {
+      return "Insufficient memory grant; spills worktable to TempDB disk I/O";
+    }
+    if (k === "NoJoinPredicate") {
+      return "Cartesian product / row explosion risk";
+    }
+    if (k.startsWith("NoStats") || k === "ColumnsWithNoStatistics") {
+      return "Missing statistics; optimizer guesses fixed selectivity";
+    }
+    if (k.startsWith("MemGrantWarn") || k === "MemoryGrantWarning" || k.startsWith("ExcessiveMemoryGrant")) {
+      return "Oversized/undersized memory grant; risks RESOURCE_SEMAPHORE waits or TempDB spill";
+    }
+    if (k === "UnmatchedIndexes") {
+      return "Filtered index skipped due to parameterization or predicate mismatch";
+    }
+    if (k.startsWith("Wait[")) {
+      return "Operator blocked waiting on resource during execution";
+    }
+    if (k.startsWith("ParallelSkew")) {
+      return "≥80% rows on 1 worker thread; parallel cores underutilized";
+    }
+    if (k.startsWith("ParameterSniffing")) {
+      return "Compiled value differs from runtime value; plan may be suboptimal";
+    }
+    if (k === "FullUpdateForOnlineIndexBuild") {
+      return "Extra logging overhead during online index operation";
+    }
+    return "Optimizer warning; inspect operator predicate/statistics";
+  }
+
+  function warningsOf(el) {
+    const w = kid(el, "Warnings");
+    if (!w) return [];
+    const out = [];
+    for (let i = 0; i < w.attributes.length; i++) {
+      const a = w.attributes[i];
+      if (a.value === "true" || a.value === "1") out.push(a.name);
+    }
+    for (let i = 0; i < w.children.length; i++) {
+      const c = w.children[i];
+      const t = tag(c);
+      if (t === "PlanAffectingConvert") {
+        out.push(`PlanAffectingConvert[${c.getAttribute("ConvertIssue")}: ${cleanExpr(c.getAttribute("Expression"))}]`);
+      } else if (t === "ColumnsWithNoStatistics") {
+        const cols = Array.from(c.children).map((x) => cleanExpr(x.getAttribute("Column") || "")).filter(Boolean);
+        out.push(`NoStats[${cols.join(",")}]`);
+      } else if (t === "SpillToTempDb") {
+        out.push(`SpillToTempDb(lvl ${c.getAttribute("SpillLevel")})`);
+      } else if (t === "SortSpillDetails" || t === "HashSpillDetails") {
+        out.push(`${t}(wr ${c.getAttribute("WritesToTempDb")} pg rd ${c.getAttribute("ReadsFromTempDb")} pg)`);
+      } else if (t === "Wait") {
+        out.push(`Wait[${c.getAttribute("WaitType")} ${c.getAttribute("WaitTime")} ms]`);
+      } else if (t === "MemoryGrantWarning") {
+        out.push(
+          `MemGrantWarn[${c.getAttribute("GrantWarningKind")} req ${kbToMb(fl(c, "RequestedMemory"))} ` +
+          `granted ${kbToMb(fl(c, "GrantedMemory"))} used ${kbToMb(fl(c, "MaxUsedMemory"))}]`
+        );
+      } else {
+        out.push(t);
+      }
+    }
+    return out;
+  }
+
+  function runtimeOf(r) {
+    const ri = kid(r, "RunTimeInformation");
+    if (!ri) return null;
+    const isParallel = r.getAttribute("Parallel") === "1" || r.getAttribute("Parallel") === "true";
+    const agg = {
+      ActualRows: 0, ActualRowsRead: 0, ActualExecutions: 0,
+      ActualLogicalReads: 0, ActualPhysicalReads: 0, ActualCPUms: 0,
+      ActualRebinds: 0, ActualRewinds: 0, ela: 0, skewPct: 0, threads: 0
+    };
+    let maxExec = 0;
+    const threadRows = [];
+    for (const t of kids(ri, "RunTimeCountersPerThread")) {
+      agg.ActualRows += fl(t, "ActualRows");
+      agg.ActualRowsRead += fl(t, "ActualRowsRead");
+      agg.ActualLogicalReads += fl(t, "ActualLogicalReads");
+      agg.ActualPhysicalReads += fl(t, "ActualPhysicalReads");
+      agg.ActualCPUms += fl(t, "ActualCPUms");
+      agg.ActualRebinds += fl(t, "ActualRebinds");
+      agg.ActualRewinds += fl(t, "ActualRewinds");
+      const ex = fl(t, "ActualExecutions");
+      agg.ActualExecutions += ex;
+      if (ex > maxExec) maxExec = ex;
+      const ela = fl(t, "ActualElapsedms");
+      if (ela > agg.ela) agg.ela = ela;
+      const th = t.getAttribute("Thread");
+      if (th !== null && th !== "0") {
+        threadRows.push(fl(t, "ActualRows"));
+      }
+    }
+    if (isParallel && maxExec > 0) {
+      agg.ActualExecutions = maxExec;
+    }
+    const sumTh = threadRows.reduce((a, b) => a + b, 0);
+    if (threadRows.length > 1 && sumTh >= 1000) {
+      const maxShare = Math.max(...threadRows) / sumTh;
+      if (maxShare >= 0.80) {
+        agg.skewPct = Math.round(maxShare * 100);
+        agg.threads = threadRows.length;
+      }
+    }
+    return agg;
+  }
+
+  function buildNode(r, depth, parentId, stmtCost, stmtIdx, flat, insideSpool) {
+    let op = null;
+    for (let i = 0; i < r.children.length; i++) {
+      if (!OP_SKIP.has(tag(r.children[i]))) {
+        op = r.children[i];
+        break;
+      }
+    }
+    const phys = r.getAttribute("PhysicalOp") || "?";
+    const isSpool = /Spool/i.test(phys);
+    const node = {
+      stmtIdx,
+      id: r.getAttribute("NodeId"),
+      parentId,
+      phys,
+      logical: r.getAttribute("LogicalOp") || "",
+      est: fl(r, "EstimateRows"),
+      estExecs: fl(r, "EstimateExecutions", 1),
+      tableCard: flOpt(r, "TableCardinality"),
+      subtree: fl(r, "EstimatedTotalSubtreeCost"),
+      parallel: r.getAttribute("Parallel") === "1" || r.getAttribute("Parallel") === "true",
+      depth,
+      insideSpool: Boolean(insideSpool),
+      spoolType: null,
+      warns: warningsOf(r),
+      rt: runtimeOf(r),
+      objs: [],
+      rawObjs: [],
+      preds: [],
+      seek: [],
+      definedConverts: [],
+      extra: [],
+      children: [],
+      pct: 0,
+      own: 0,
+    };
+    flat.push(node);
+
+    if (op) {
+      // G1 F3: capture SpoolType attribute if present on the spool element
+      if (isSpool) {
+        node.spoolType = op.getAttribute("SpoolType") || r.getAttribute("SpoolType") || null;
+      }
+      for (const o of kids(op, "Object")) {
+        const schema = stripBrackets(o.getAttribute("Schema"));
+        const table = stripBrackets(o.getAttribute("Table"));
+        const index = stripBrackets(o.getAttribute("Index"));
+        const alias = stripBrackets(o.getAttribute("Alias"));
+        const s = cleanObjectParts(schema, table, index, alias);
+        if (s) {
+          node.objs.push(s);
+          node.rawObjs.push({ schema, table, index, alias });
+        }
+      }
+      for (const [k, label] of [["Lookup", "lookup"], ["ForcedIndex", "forced-index"], ["Ordered", "ordered"]]) {
+        const v = op.getAttribute(k);
+        if (v === "1" || v === "true") node.extra.push(label);
+      }
+      for (const p of kids(op, "SeekPredicates")) {
+        walkNoNestedRelOp(p, (s) => {
+          const st = tag(s);
+          if (st === "Prefix" || st === "StartRange" || st === "EndRange") {
+            const cols = [];
+            for (const rc of kids(s, "RangeColumns")) {
+              for (let i = 0; i < rc.children.length; i++) {
+                const col = rc.children[i].getAttribute("Column");
+                if (col) cols.push(stripBrackets(col));
+              }
+            }
+            const exprs = [];
+            for (const reEl of kids(s, "RangeExpressions")) {
+              walkNoNestedRelOp(reEl, (x) => {
+                if (tag(x) === "ScalarOperator" && x.getAttribute("ScalarString")) {
+                  exprs.push(cleanExpr(x.getAttribute("ScalarString")));
+                }
+              });
+            }
+            const txt = `${s.getAttribute("ScanType") || ""} ${cols.join(",")} ~ ${exprs.join(",")}`.trim();
+            if (txt && !node.seek.includes(txt)) node.seek.push(txt);
+          }
+        });
+      }
+      for (let i = 0; i < op.children.length; i++) {
+        const p = op.children[i];
+        if (PRED_TAGS.has(tag(p))) {
+          let found = null;
+          walkNoNestedRelOp(p, (x) => {
+            if (!found && tag(x) === "ScalarOperator" && x.getAttribute("ScalarString")) {
+              found = cleanExpr(x.getAttribute("ScalarString"));
+            }
+          });
+          if (found) node.preds.push(`${tag(p)}: ${found}`);
+        }
+      }
+      // G1 F6b: inspect DefinedValues on Compute Scalar / projection ops for select-list CONVERT
+      if (/Compute Scalar/i.test(phys)) {
+        for (const dv of kids(op, "DefinedValues")) {
+          walkNoNestedRelOp(dv, (x) => {
+            if (tag(x) === "ScalarOperator" && x.getAttribute("ScalarString")) {
+              const sc = cleanExpr(x.getAttribute("ScalarString"));
+              if (/\bCONVERT(?:_IMPLICIT)?\s*\(/i.test(sc) && !node.definedConverts.includes(sc)) {
+                node.definedConverts.push(sc);
+              }
+            }
+          });
+        }
+      }
+    }
+
+    const childRels = [];
+    for (let i = 0; i < r.children.length; i++) {
+      const c = r.children[i];
+      if (tag(c) === "RelOp") {
+        childRels.push(c);
+      } else {
+        walkNoNestedRelOp(c, (x) => {
+          if (tag(x) === "RelOp") childRels.push(x);
+        });
+      }
+    }
+    const children = childRels.map((rel) => buildNode(rel, depth + 1, node.id, stmtCost, stmtIdx, flat, insideSpool || isSpool));
+    node.children = children;
+    const childSum = children.reduce((a, c) => a + c.subtree, 0);
+    node.own = Math.max(node.subtree - childSum, 0);
+    node.pct = stmtCost ? (100 * node.own) / stmtCost : 0;
+    return node;
+  }
+
+  function formatMissingIndex(grp, m) {
+    const sch = stripBrackets(m.getAttribute("Schema"));
+    const tbl = stripBrackets(m.getAttribute("Table"));
+    const tblDisp = (sch && sch.toLowerCase() !== "dbo") ? `${sch}.${tbl}` : tbl;
+    const eq = [], ineq = [], inc = [];
+    for (const cg of kids(m, "ColumnGroup")) {
+      const names = Array.from(cg.children)
+        .map((c) => stripBrackets(c.getAttribute("Name")))
+        .filter(Boolean);
+      const u = (cg.getAttribute("Usage") || "").toUpperCase();
+      if (u === "EQUALITY") eq.push(...names);
+      else if (u === "INEQUALITY") ineq.push(...names);
+      else if (u === "INCLUDE") inc.push(...names);
+    }
+    const keys = eq.concat(ineq).join(", ");
+    const incStr = inc.length ? ` INCLUDE (${inc.join(", ")})` : "";
+    const imp = grp.getAttribute("Impact") || "?";
+    return `impact ${imp}% (threshold ≥20%) → ON ${tblDisp} (${keys})${incStr}`;
+  }
+
+  function parseShowPlan(rawText) {
+    const cleaned = rawText.replace(/^\uFEFF/, "").trim().replace(/^<\?xml[^>]*\?>/, "");
+    const parser = new DOMParser();
+    const doc = parser.parseFromString(cleaned, "application/xml");
+    const err = doc.querySelector("parsererror");
+    if (err) {
+      throw new Error("XML parse error: " + flatText(err.textContent));
+    }
+    const root = doc.documentElement;
+    if (tag(root) !== "ShowPlanXML") {
+      return { isShowPlan: false, root };
+    }
+
+    const build = root.getAttribute("Build") || null;
+    const version = root.getAttribute("Version") || null;
+    let nTotal = 0;
+    const statements = [];
+
+    const allEls = root.getElementsByTagName("*");
+    for (let i = 0; i < allEls.length; i++) {
+      const st = allEls[i];
+      if (!tag(st).startsWith("Stmt") || st.getAttribute("StatementText") === null) continue;
+      nTotal++;
+      const qp = kid(st, "QueryPlan");
+      if (!qp) continue;
+
+      const stmtIdx = statements.length + 1;
+      const stmtType = st.getAttribute("StatementType") || "?";
+      const cost = fl(st, "StatementSubTreeCost");
+      const estRows = fl(st, "StatementEstRows");
+      const stmtText = cleanSqlText(st.getAttribute("StatementText") || "");
+
+      const dop = qp.getAttribute("DegreeOfParallelism");
+      const nonParallel = qp.getAttribute("NonParallelPlanReason");
+      const ce = st.getAttribute("CardinalityEstimationModelVersion");
+      const optLevel = st.getAttribute("StatementOptmLevel");
+      const earlyAbort = st.getAttribute("StatementOptmEarlyAbortReason");
+      const paramType = st.getAttribute("ParameterizationType");
+      const compileTime = qp.getAttribute("CompileTime");
+      const compileCpu = qp.getAttribute("CompileCPU");
+      const compileMem = qp.getAttribute("CompileMemory");
+      const cachedPlanSize = qp.getAttribute("CachedPlanSize");
+
+      const so = kid(st, "StatementSetOptions");
+      let setOpts = null;
+      if (so) {
+        const off = [], on = [];
+        for (let a = 0; a < so.attributes.length; a++) {
+          const attr = so.attributes[a];
+          if (attr.value === "false" || attr.value === "0") off.push(attr.name);
+          else on.push(attr.name);
+        }
+        setOpts = { off, on };
+      }
+
+      const qts = kid(qp, "QueryTimeStats");
+      const timeStats = qts ? {
+        cpuMs: fl(qts, "CpuTime"),
+        elaMs: fl(qts, "ElapsedTime"),
+        udfCpuMs: qts.getAttribute("UdfCpuTime") ? fl(qts, "UdfCpuTime") : null,
+      } : null;
+
+      const grantEl = kid(qp, "MemoryGrantInfo");
+      let memGrant = null;
+      if (grantEl) {
+        const reqKb = flOpt(grantEl, "RequestedMemory");
+        const grantedKb = flOpt(grantEl, "GrantedMemory");
+        const usedKb = flOpt(grantEl, "MaxUsedMemory");
+        const desiredKb = flOpt(grantEl, "DesiredMemory");
+        const waitMs = flOpt(grantEl, "GrantWaitTime") || 0;
+        if (reqKb !== null || grantedKb !== null || usedKb !== null || desiredKb !== null) {
+          memGrant = { reqKb, grantedKb, usedKb, desiredKb, waitMs };
+        }
+      }
+
+      const ws = kid(qp, "WaitStats");
+      const waits = ws ? Array.from(ws.children)
+        .filter((w) => fl(w, "WaitTimeMs") > 0)
+        .sort((a, b) => fl(b, "WaitTimeMs") - fl(a, "WaitTimeMs"))
+        .map((w) => ({
+          type: w.getAttribute("WaitType"),
+          ms: fl(w, "WaitTimeMs"),
+          count: fl(w, "WaitCount"),
+        })) : null;
+
+      const su = kid(qp, "OptimizerStatsUsage");
+      const statsUsage = su ? kids(su, "StatisticsInfo").map((si) => {
+        const sch = stripBrackets(si.getAttribute("Schema"));
+        const tbl = stripBrackets(si.getAttribute("Table"));
+        const obj = (sch && sch.toLowerCase() !== "dbo") ? `${sch}.${tbl}` : tbl;
+        const stat = stripBrackets(si.getAttribute("Statistics"));
+        const modCount = flOpt(si, "ModificationCount");
+        const samplingPct = flOpt(si, "SamplingPercent");
+        const lastUpdate = si.getAttribute("LastUpdate") || "-";
+        return { obj, stat, modCount, samplingPct, lastUpdate };
+      }) : null;
+
+      const mi = kid(qp, "MissingIndexes");
+      const missingIndexes = [];
+      if (mi) {
+        for (const grp of kids(mi, "MissingIndexGroup")) {
+          for (const m of kids(grp, "MissingIndex")) {
+            missingIndexes.push(formatMissingIndex(grp, m));
+          }
+        }
+      }
+
+      const pl = kid(qp, "ParameterList");
+      const paramList = pl ? Array.from(pl.children).map((c) => ({
+        name: c.getAttribute("Column"),
+        type: c.getAttribute("ParameterDataType") || "",
+        compiled: c.getAttribute("ParameterCompiledValue"),
+        runtime: c.getAttribute("ParameterRuntimeValue"),
+      })) : [];
+
+      const planWarns = warningsOf(qp);
+
+      const rootRel = kid(qp, "RelOp");
+      const nodes = [];
+      if (rootRel) {
+        const stmtCost = cost || fl(rootRel, "EstimatedTotalSubtreeCost");
+        buildNode(rootRel, 0, null, stmtCost, stmtIdx, nodes, false);
+      }
+      const actual = nodes.some((n) => n.rt !== null);
+      const totLr = actual ? nodes.reduce((s, n) => s + (n.rt ? n.rt.ActualLogicalReads : 0), 0) : 0;
+      const totPr = actual ? nodes.reduce((s, n) => s + (n.rt ? n.rt.ActualPhysicalReads : 0), 0) : 0;
+
+      statements.push({
+        stmtIdx, stmtType, cost, estRows, stmtText,
+        dop, nonParallel, ce, optLevel, earlyAbort, paramType,
+        compileTime, compileCpu, compileMem, cachedPlanSize,
+        setOpts, timeStats, memGrant, waits, statsUsage,
+        missingIndexes, paramList, planWarns, nodes,
+        actual, totLr, totPr,
+      });
+    }
+
+    return { isShowPlan: true, build, version, nTotal, statements };
+  }
+
+  // ───────────────────────── T1 Memory Grant Helper ─────────────────────────
+  function isMemGrantZeroOrAbsent(mg) {
+    if (!mg) return true;
+    return Math.max(mg.reqKb || 0, mg.grantedKb || 0, mg.usedKb || 0, mg.desiredKb || 0) === 0;
+  }
+
+  function formatMemGrant(mg) {
+    if (isMemGrantZeroOrAbsent(mg)) return "0 KB / absent — confirm actual, spill risk";
+    const parts = [];
+    if (mg.reqKb !== null) parts.push(`req ${kbToMb(mg.reqKb)}`);
+    if (mg.grantedKb !== null) parts.push(`granted ${kbToMb(mg.grantedKb)}`);
+    if (mg.usedKb !== null) {
+      const pct = mg.grantedKb ? ` (${Math.round((mg.usedKb / mg.grantedKb) * 100)}%)` : "";
+      parts.push(`used ${kbToMb(mg.usedKb)}${pct}`);
+    }
+    if (mg.desiredKb !== null) parts.push(`desired ${kbToMb(mg.desiredKb)}`);
+    if (mg.waitMs) parts.push(`wait ${num(mg.waitMs)} ms`);
+    return parts.join(", ");
+  }
+
+  // ───────────────────────── Parameter Consolidation (T1 Trust) ─────────────────────────
+  function buildParameters(sqlInfo, statements) {
+    const map = new Map();
+    const tableVarSet = new Set((sqlInfo ? sqlInfo.tableVars : []).map((t) => t.toLowerCase()));
+
+    const ensure = (name) => {
+      const key = name.toLowerCase();
+      if (!map.has(key)) {
+        map.set(key, { name, type: "-", roles: new Set(), compiled: null, runtime: null, sqlLit: null, isTableVar: tableVarSet.has(key) });
+      }
+      return map.get(key);
+    };
+
+    for (const s of statements) {
+      for (const p of s.paramList) {
+        if (!p.name) continue;
+        const rec = ensure(p.name);
+        if (p.type) rec.type = p.type;
+        rec.roles.add("compiled param");
+        if (p.compiled !== null && p.compiled !== "") rec.compiled = p.compiled;
+        if (p.runtime !== null && p.runtime !== "") rec.runtime = p.runtime;
+      }
+    }
+
+    if (sqlInfo) {
+      for (const p of sqlInfo.params) {
+        const rec = ensure(p.name);
+        if (rec.type === "-" && p.type) rec.type = p.type;
+        rec.roles.add("local var");
+        if (p.value && !rec.sqlLit) rec.sqlLit = p.value;
+      }
+      for (const tv of sqlInfo.tableVars) {
+        const rec = ensure(tv);
+        rec.isTableVar = true;
+        rec.type = "TABLE";
+        rec.roles.add("table var");
+      }
+      for (const v of sqlInfo.referencedVars) {
+        const rec = ensure(v);
+        if (!rec.roles.size) rec.roles.add("SQL ref");
+      }
+    }
+
+    for (const s of statements) {
+      for (const v of extractSqlVars(s.stmtText)) {
+        const rec = ensure(v);
+        if (!rec.roles.size) rec.roles.add("SQL ref");
+      }
+      for (const n of s.nodes) {
+        for (const sk of n.seek) {
+          for (const m of sk.matchAll(/(?<![@\w])@([A-Za-z_]\w*)/g)) {
+            ensure("@" + m[1]).roles.add("seek");
+          }
+        }
+        for (const pr of n.preds) {
+          for (const m of pr.matchAll(/(?<![@\w])@([A-Za-z_]\w*)/g)) {
+            const role = /ProbeResidual/i.test(pr) ? "join" : "filter";
+            ensure("@" + m[1]).roles.add(role);
+          }
+        }
+      }
+    }
+
+    const list = [];
+    for (const rec of map.values()) {
+      let val = "unknown";
+      let rawVal = null;
+      if (rec.isTableVar) {
+        val = "table variable";
+      } else if (rec.compiled !== null && rec.runtime !== null) {
+        const diff = rec.compiled !== rec.runtime ? " (⚠sniffing: differs)" : "";
+        val = `compiled=${rec.compiled}; runtime=${rec.runtime}${diff}`;
+        rawVal = rec.runtime;
+      } else if (rec.compiled !== null) {
+        val = `compiled=${rec.compiled}`;
+        rawVal = rec.compiled;
+      } else if (rec.runtime !== null) {
+        val = `runtime=${rec.runtime}`;
+        rawVal = rec.runtime;
+      } else if (rec.sqlLit !== null) {
+        val = `sql=${rec.sqlLit}`;
+        rawVal = rec.sqlLit;
+      }
+      list.push({
+        name: rec.name,
+        type: rec.type,
+        role: Array.from(rec.roles).join("+") || "unknown",
+        value: val,
+        rawVal,
+        isUnknown: !rec.isTableVar && val === "unknown",
+      });
+    }
+    return list;
+  }
+
+  // ───────────────────────── v4.1 Rule-Based Findings (F1–F13, evidence-gated) ─────────────────────────
+  function opRef(n, multiStmt) {
+    return multiStmt ? `S${n.stmtIdx}#${n.id}` : `#${n.id}`;
+  }
+
+  function isTopOp(n) {
+    return /^Top$|\bTopN\b/i.test(n.phys + " " + n.logical);
+  }
+
+  // v4.1: F2b scoped strictly to pass-through / filter operators (excludes aggregates, joins, tops, spools)
+  function isPassThroughOp(n) {
+    const op = n.phys + " " + n.logical;
+    if (/(Aggregate|Join|Nested Loops|Hash Match|Merge Join|Top|TopN|Spool|Concatenation|Union|Collapse|Split)/i.test(op)) {
+      return false;
+    }
+    return /^(Filter|Compute Scalar|Segment|Sequence Project|Parallelism|Sort|Assert)$/i.test(n.phys.trim());
+  }
+
+  function loopBehavior(outerEst, outEst) {
+    if (outEst > outerEst * 1.1) return "grow";
+    if (outEst < outerEst * 0.9) return "filter";
+    return "pass";
+  }
+
+  function collectDescendantIds(rootNode, outSet) {
+    if (!rootNode) return;
+    for (const c of rootNode.children) {
+      outSet.add(`${c.stmtIdx}#${c.id}`);
+      collectDescendantIds(c, outSet);
+    }
+  }
+
+  function buildRuleFindings(sqlInfo, statements, params, allStats, flaggedStats, topHot) {
+    const multiStmt = statements.length > 1;
+    const allNodes = statements.flatMap((s) => s.nodes);
+    const anyActual = statements.some((s) => s.actual);
+    const fullSql = sqlInfo
+      ? sqlInfo.cleaned
+      : statements.map((s) => s.stmtText).join("\n");
+    const cleanSql = stripSqlStringsAndComments(fullSql);
+    const orderByClauses = extractOrderByClauses(cleanSql);
+    const filterJoinClauses = extractFilterJoinClauses(cleanSql);
+
+    // v4.1: Paren-aware detection of dynamic CASE ORDER BY + driving @param (e.g. @orderBy)
+    let dynamicOrderByQuote = null;
+    let dynamicOrderByParam = null;
+    for (const ob of orderByClauses) {
+      if (/\bCASE\b/i.test(ob)) {
+        const pm = ob.match(/\bCASE\b[\s\S]{0,200}?(@[A-Za-z_]\w*)/i);
+        if (pm) {
+          dynamicOrderByParam = pm[1];
+          dynamicOrderByQuote = flatText(pm[0]).slice(0, 90);
+          break;
+        } else if (!dynamicOrderByQuote) {
+          const cm = ob.match(/\bCASE\b[\s\S]{0,90}/i);
+          dynamicOrderByQuote = cm ? flatText(cm[0]).slice(0, 90) : "CASE ...";
+        }
+      }
+    }
+
+    // Collect descendant node keys of topHot (for hypothesis sort-path anchor selection)
+    const sortPathIds = new Set();
+    if (topHot && /(Sort|Hash Match)/i.test(topHot.phys)) {
+      collectDescendantIds(topHot, sortPathIds);
+    }
+
+    const findings = [];
+    const meta = {
+      f2aAnchors: [],
+      f2aTopShown: [],
+      hypothesisAnchors: [],
+      dynamicOrderByParam,
+      dynamicOrderByQuote,
+      f6bExprs: [],
+      multiHitTables: [],
+      flaggedStatTables: [],
+      hasSpool: allNodes.some((n) => /Spool/i.test(n.phys)),
+    };
+
+    // ── F1: TempDB Spill or High-Impact Blocking Sort / Hash ──
+    {
+      const spillNodes = allNodes.filter((n) =>
+        n.warns.some((w) => w.startsWith("SpillToTempDb") || w.startsWith("SortSpillDetails") || w.startsWith("HashSpillDetails"))
+      );
+      const blockNodes = allNodes.filter((n) =>
+        /(Sort|Hash Match)/i.test(n.phys) && (n.pct >= 20 || n.est >= 10000)
+      );
+      if (spillNodes.length) {
+        spillNodes.sort((a, b) => b.pct - a.pct);
+        const top = spillNodes[0];
+        const spillTxt = top.warns.find((w) => /Spill/i.test(w));
+        const isSort = /Sort/i.test(top.phys);
+        findings.push({
+          id: "F1", sev: "P0",
+          op: spillNodes.map((n) => opRef(n, multiStmt)).join(", "),
+          operator: `${top.phys}${top.logical && top.logical !== top.phys ? ` (${top.logical})` : ""}`,
+          costPct: `${Math.round(top.pct)}%`,
+          estRows: `${num(top.est)} rows`,
+          mechanism: `${opRef(top, multiStmt)} ${spillTxt} (threshold: 0 spills)` + (isSort && dynamicOrderByQuote ? `; dynamic ORDER BY \`${dynamicOrderByQuote}\`` : ""),
+          action: isSort && dynamicOrderByQuote
+            ? "Split per-branch queries + OPTION(RECOMPILE); each branch indexed on ORDER BY column + PK"
+            : "Fix upstream CE or add index matching sort/join key order to eliminate TempDB spill",
+          conf: "High",
+        });
+      } else if (blockNodes.length) {
+        blockNodes.sort((a, b) => (b.pct - a.pct) || (b.est - a.est));
+        const top = blockNodes[0];
+        const isSort = /Sort/i.test(top.phys);
+        const inRows = top.children.length ? Math.max(...top.children.map((c) => c.est)) : top.est;
+        const anchor = `${opRef(top, multiStmt)}: ${num(inRows)}→${num(top.est)} rows`;
+        const mechExtra = isSort && dynamicOrderByQuote
+          ? `; dynamic ORDER BY \`${dynamicOrderByQuote}\``
+          : "";
+        findings.push({
+          id: "F1", sev: "P1",
+          op: blockNodes.map((n) => opRef(n, multiStmt)).join(", "),
+          operator: `${top.phys}${top.logical && top.logical !== top.phys ? ` (${top.logical})` : ""}`,
+          costPct: `${Math.round(top.pct)}%`,
+          estRows: `${num(top.est)} rows`,
+          mechanism: `Blocking operator ${anchor} (threshold: ≥20% cost or ≥10k rows)${mechExtra}`,
+          action: isSort && dynamicOrderByQuote
+            ? "Split per-branch queries + OPTION(RECOMPILE); each branch indexed on ORDER BY column + PK"
+            : (isSort
+                ? "Add/align index key order with static ORDER BY/GROUP BY or narrow input rows before Sort"
+                : "Index join/group keys or pre-aggregate build-side rows before Hash Match"),
+          conf: anyActual ? "High" : "Med",
+        });
+      }
+    }
+
+    // ── F2a (v4.1): Cardinality Fan-Out (parent >= 3x child, excl. Top/TopN) — Ranked by est parent rows DESC, top 4 explicit ──
+    {
+      const fanOuts = [];
+      for (const n of allNodes) {
+        if (isTopOp(n) || !n.children.length) continue;
+        const maxChildEst = Math.max(...n.children.map((c) => c.est));
+        if (maxChildEst > 0 && n.est >= 3 * maxChildEst && n.est >= 10) {
+          const ratio = n.est / maxChildEst;
+          const anchor = `${opRef(n, multiStmt)}: ${num(maxChildEst)}→${num(n.est)} (${fmtRatio(ratio)}×)`;
+          const inSortPath = sortPathIds.has(`${n.stmtIdx}#${n.id}`) && !n.insideSpool;
+          fanOuts.push({ node: n, ratio, maxChildEst, anchor, inSortPath });
+        }
+      }
+      if (fanOuts.length) {
+        // v4.1: Re-rank by est parent rows DESC (tie-break by ratio DESC) so high-volume drivers (#5, #18) lead
+        fanOuts.sort((a, b) => (b.node.est - a.node.est) || (b.ratio - a.ratio));
+        meta.f2aAnchors = fanOuts;
+        const top4 = fanOuts.slice(0, 4);
+        meta.f2aTopShown = top4;
+
+        // v4.1: Hypothesis picks the shallowest non-spool anchor in the sort path (not highest ratio inside a spool)
+        const inPath = fanOuts.filter((x) => x.inSortPath);
+        const nonSpool = fanOuts.filter((x) => !x.node.insideSpool);
+        const hypPool = inPath.length ? inPath : (nonSpool.length ? nonSpool : fanOuts);
+        const hypSorted = hypPool.slice().sort((a, b) => (a.node.depth - b.node.depth) || (b.node.est - a.node.est));
+        meta.hypothesisAnchors = hypSorted.slice(0, 2);
+
+        const top = top4[0];
+        const anchorsStr = top4.map((x) => x.anchor).join("; ") + (fanOuts.length > 4 ? ` (+${fanOuts.length - 4})` : "");
+        findings.push({
+          id: "F2a", sev: "P1",
+          op: top4.map((x) => opRef(x.node, multiStmt)).join(", ") + (fanOuts.length > 4 ? ` (+${fanOuts.length - 4})` : ""),
+          operator: `${top.node.phys}${top.node.logical && top.node.logical !== top.node.phys ? ` (${top.node.logical})` : ""}`,
+          costPct: `${Math.round(top.node.pct)}%`,
+          estRows: `${num(top.node.est)} rows`,
+          mechanism: `Fan-out ≥3× (excl. Top/TopN, ranked by est rows): ${anchorsStr}`,
+          action: "Pre-aggregate child side before join or tighten join keys to stop row multiplication",
+          conf: anyActual ? "High" : "Med",
+        });
+      }
+    }
+
+    // ── F2b (v4.1): Cardinality Collapse scoped strictly to pass-through ops only (excludes aggregates/joins/tops/spools) ──
+    {
+      const collapses = [];
+      for (const n of allNodes) {
+        if (!isPassThroughOp(n) || !n.children.length) continue;
+        const maxChildEst = Math.max(...n.children.map((c) => c.est));
+        if (maxChildEst >= 10 && n.est <= 0.1 * maxChildEst) {
+          const dropRatio = maxChildEst / Math.max(n.est, 1);
+          const anchor = `${opRef(n, multiStmt)}: ${num(maxChildEst)}→${num(n.est)} (${fmtRatio(dropRatio)}×)`;
+          collapses.push({ node: n, ratio: dropRatio, maxChildEst, anchor });
+        }
+      }
+      if (collapses.length) {
+        collapses.sort((a, b) => (b.maxChildEst - a.maxChildEst) || (b.ratio - a.ratio));
+        const top = collapses[0];
+        const anchorsStr = collapses.slice(0, 4).map((x) => x.anchor).join("; ") + (collapses.length > 4 ? ` (+${collapses.length - 4})` : "");
+        findings.push({
+          id: "F2b", sev: "P1",
+          op: collapses.slice(0, 4).map((x) => opRef(x.node, multiStmt)).join(", ") + (collapses.length > 4 ? ` (+${collapses.length - 4})` : ""),
+          operator: `${top.node.phys}${top.node.logical && top.node.logical !== top.node.phys ? ` (${top.node.logical})` : ""}`,
+          costPct: `${Math.round(top.node.pct)}%`,
+          estRows: `${num(top.node.est)} rows`,
+          mechanism: `Pass-through collapse ≤0.1×: ${anchorsStr}`,
+          action: "Verify filter selectivity with actuals; push selective filter earlier or update stats",
+          conf: anyActual ? "High" : "Med",
+        });
+      }
+    }
+
+    // ── F2c (Actual plan only): Actual vs Estimated CE Mismatch >= 10x ──
+    if (anyActual) {
+      const ceMisses = [];
+      for (const n of allNodes) {
+        if (n.rt && n.rt.ActualExecutions > 0) {
+          const actPerExec = n.rt.ActualRows / n.rt.ActualExecutions;
+          const hi = Math.max(actPerExec, n.est);
+          const lo = Math.max(Math.min(actPerExec, n.est), 1);
+          const ratio = hi / lo;
+          if (hi >= 100 && ratio >= 10) {
+            const anchor = `${opRef(n, multiStmt)}: est ${num(n.est)}→act ${num(actPerExec)} (${fmtRatio(ratio)}×)`;
+            ceMisses.push({ node: n, ratio, anchor });
+          }
+        }
+      }
+      if (ceMisses.length) {
+        ceMisses.sort((a, b) => b.ratio - a.ratio);
+        const top = ceMisses[0];
+        findings.push({
+          id: "F2c", sev: "P0",
+          op: ceMisses.slice(0, 4).map((x) => opRef(x.node, multiStmt)).join(", ") + (ceMisses.length > 4 ? ` (+${ceMisses.length - 4})` : ""),
+          operator: `${top.node.phys}${top.node.logical && top.node.logical !== top.node.phys ? ` (${top.node.logical})` : ""}`,
+          costPct: `${Math.round(top.node.pct)}%`,
+          estRows: `${num(top.node.est)} rows`,
+          mechanism: `Actual vs Est CE mismatch ≥10×: ${ceMisses.slice(0, 4).map((x) => x.anchor).join("; ")}`,
+          action: "Update stale stats, fix parameter sniffing, or materialize complex CTEs into indexed #temp",
+          conf: "High",
+        });
+      }
+    }
+
+    // ── F3: Any Spool (G1: NO "TempDB" unless SpoolType attribute is present) ──
+    {
+      const spools = allNodes.filter((n) => /Spool/i.test(n.phys));
+      if (spools.length) {
+        const sumPct = Math.round(spools.reduce((a, n) => a + n.pct, 0));
+        const maxEst = Math.max(...spools.map((n) => n.est));
+        const types = uniqueList(spools.map((n) => n.phys + (n.logical && n.logical !== n.phys ? ` (${n.logical})` : ""))).join(", ");
+        const spoolTypes = uniqueList(spools.map((n) => n.spoolType).filter(Boolean));
+        const anchors = spools.map((n) => `${opRef(n, multiStmt)} ${n.phys} (${num(n.est)} rows)`).join("; ");
+        const storageNote = spoolTypes.length
+          ? `SpoolType=${spoolTypes.join(",")} (TempDB worktable)`
+          : "SpoolType absent in XML — confirm actual worktable I/O";
+        findings.push({
+          id: "F3", sev: "P1",
+          op: spools.map((n) => opRef(n, multiStmt)).join(", "),
+          operator: types,
+          costPct: `${sumPct}%`,
+          estRows: `${num(maxEst)} rows`,
+          mechanism: `${spools.length} spool(s) (threshold: 0): ${anchors}; ${storageNote}`,
+          action: "Add supporting index on inner join/subquery keys or pre-aggregate into indexed #temp table",
+          conf: "High",
+        });
+      }
+    }
+
+    // ── F4: Object hit >= 3x ──
+    {
+      const tblHits = new Map();
+      for (const n of allNodes) {
+        if (!n.rawObjs.length) continue;
+        const o = n.rawObjs[0];
+        if (!o.table) continue;
+        const key = (o.schema && o.schema.toLowerCase() !== "dbo") ? `${o.schema}.${o.table}` : o.table;
+        if (!tblHits.has(key)) tblHits.set(key, []);
+        tblHits.get(key).push(n);
+      }
+      const multiHit = Array.from(tblHits.entries())
+        .filter(([, ns]) => ns.length >= 3)
+        .sort((a, b) => b[1].length - a[1].length);
+      if (multiHit.length) {
+        meta.multiHitTables = multiHit.map(([t, ns]) => ({ table: t, count: ns.length }));
+        const [topTbl, topNs] = multiHit[0];
+        const sumPct = Math.round(topNs.reduce((a, n) => a + n.pct, 0));
+        const sumEst = topNs.reduce((a, n) => a + n.est, 0);
+        const summary = multiHit.map(([t, ns]) => `${t} (${ns.length}×: ${ns.map((x) => opRef(x, multiStmt)).join(",")})`).join("; ");
+        findings.push({
+          id: "F4", sev: "P1",
+          op: topNs.map((n) => opRef(n, multiStmt)).join(", "),
+          operator: topTbl,
+          costPct: `${sumPct}%`,
+          estRows: `${num(sumEst)} rows`,
+          mechanism: `Repeated object access (threshold ≥3×): ${summary}`,
+          action: "Consolidate repeated scans via single-pass conditional aggregation or indexed #temp table",
+          conf: "High",
+        });
+      }
+    }
+
+    // ── F5: Stale / low-sample stats ──
+    {
+      if (flaggedStats.length) {
+        const byTable = new Map();
+        for (const u of flaggedStats) {
+          byTable.set(u.obj, (byTable.get(u.obj) || 0) + 1);
+        }
+        const tblEntries = Array.from(byTable.entries()).sort((a, b) => b[1] - a[1]);
+        meta.flaggedStatTables = tblEntries.map(([t, c]) => ({ table: t, count: c }));
+        const worst = flaggedStats[0];
+        const perTblStr = tblEntries.map(([t, c]) => `${t}: ${c}`).join(", ");
+        const worstSamp = worst.samplingPct !== null ? `${worst.samplingPct.toFixed(1)}%` : "?";
+        findings.push({
+          id: "F5", sev: "P1",
+          op: "Stats",
+          operator: `Table Stats (${byTable.size} table${byTable.size === 1 ? "" : "s"})`,
+          costPct: "-",
+          estRows: "-",
+          mechanism: `${flaggedStats.length}/${allStats.length} flagged (mod >500 or samp <20%): ${perTblStr}; worst \`${worst.obj}.${worst.stat}\` (mod=${num(worst.modCount)}, samp=${worstSamp})`,
+          action: `Run UPDATE STATISTICS WITH FULLSCAN (or ≥50% sample) on ${tblEntries.slice(0, 3).map(([t]) => t).join(", ")}`,
+          conf: "High",
+        });
+      }
+    }
+
+    // ── F6a (P1): SeekPlan / predicate CONVERT_IMPLICIT ──
+    // ── F6b (P3): CardinalityEstimate-only or select-list CONVERT (cosmetic; Warnings inherits this) ──
+    {
+      const predConvQuotes = [];
+      const predConvNodes = [];
+      const selectConvQuotes = [];
+      const selectConvNodes = [];
+
+      for (const s of statements) {
+        for (const w of s.planWarns) {
+          if (w.startsWith("PlanAffectingConvert")) {
+            if (/Seek\s*Plan/i.test(w)) {
+              predConvQuotes.push(`Plan: ${w}`);
+            } else {
+              selectConvQuotes.push(`Plan: ${w}`);
+              meta.f6bExprs.push(w);
+            }
+          }
+        }
+      }
+
+      for (const n of allNodes) {
+        const ref = opRef(n, multiStmt);
+        for (const w of n.warns) {
+          if (w.startsWith("PlanAffectingConvert")) {
+            if (/Seek\s*Plan/i.test(w)) {
+              predConvQuotes.push(`${ref}: ${w}`);
+              predConvNodes.push(n);
+            } else {
+              selectConvQuotes.push(`${ref}: ${w}`);
+              selectConvNodes.push(n);
+              meta.f6bExprs.push(w);
+            }
+          }
+        }
+        for (const expr of n.seek.concat(n.preds)) {
+          if (/\bCONVERT_IMPLICIT\s*\(/i.test(expr)) {
+            predConvQuotes.push(`${ref}: \`${expr.slice(0, 100)}\``);
+            predConvNodes.push(n);
+          }
+        }
+        for (const sc of n.definedConverts) {
+          selectConvQuotes.push(`${ref}: \`${sc.slice(0, 100)}\``);
+          selectConvNodes.push(n);
+          meta.f6bExprs.push(sc);
+        }
+      }
+
+      if (predConvQuotes.length) {
+        const uniqNodes = uniqueList(predConvNodes);
+        const top = uniqNodes[0] || null;
+        findings.push({
+          id: "F6a", sev: "P1",
+          op: uniqNodes.length ? uniqNodes.map((n) => opRef(n, multiStmt)).join(", ") : "Plan",
+          operator: top ? top.phys : "QueryPlan",
+          costPct: top ? `${Math.round(top.pct)}%` : "-",
+          estRows: top ? `${num(top.est)} rows` : "-",
+          mechanism: `Predicate CONVERT_IMPLICIT (threshold: 0): ${uniqueList(predConvQuotes).slice(0, 3).join("; ")}`,
+          action: "Align parameter/variable and predicate column data types (e.g. varchar vs nvarchar) to restore index seek",
+          conf: "High",
+        });
+      }
+
+      if (selectConvQuotes.length) {
+        const uniqNodes = uniqueList(selectConvNodes);
+        const top = uniqNodes[0] || null;
+        findings.push({
+          id: "F6b", sev: "P3",
+          op: uniqNodes.length ? uniqNodes.map((n) => opRef(n, multiStmt)).join(", ") : "Plan",
+          operator: top ? top.phys : "Compute Scalar",
+          costPct: top ? `${Math.round(top.pct)}%` : "-",
+          estRows: top ? `${num(top.est)} rows` : "-",
+          mechanism: `Cardinality estimate / select-list CONVERT (cosmetic, non-predicate): ${uniqueList(selectConvQuotes).slice(0, 2).join("; ")}`,
+          action: "Cosmetic output/CE conversion only — no predicate/index remediation required",
+          conf: "High",
+        });
+      }
+    }
+
+    // ── F7: Sort|Hash present + memory grant 0/absent ──
+    {
+      const memRiskNodes = [];
+      for (const s of statements) {
+        const shNodes = s.nodes.filter((n) => /(Sort|Hash Match)/i.test(n.phys));
+        if (shNodes.length && isMemGrantZeroOrAbsent(s.memGrant)) {
+          memRiskNodes.push(...shNodes);
+        }
+      }
+      if (memRiskNodes.length) {
+        memRiskNodes.sort((a, b) => (b.pct - a.pct) || (b.est - a.est));
+        const top = memRiskNodes[0];
+        const sumPct = Math.round(memRiskNodes.reduce((a, n) => a + n.pct, 0));
+        const anchors = memRiskNodes.map((n) => `${opRef(n, multiStmt)} ${n.phys} (${num(n.est)} rows)`).join("; ");
+        findings.push({
+          id: "F7", sev: "P1",
+          op: memRiskNodes.map((n) => opRef(n, multiStmt)).join(", "),
+          operator: "Memory Grant (Sort/Hash)",
+          costPct: `${sumPct}%`,
+          estRows: `${num(top.est)} rows`,
+          mechanism: `MemoryGrantInfo = 0 KB / absent with memory-consuming operator(s): ${anchors}`,
+          action: "Capture Actual Execution Plan + sys.dm_exec_query_memory_grants to verify granted MB and spill risk",
+          conf: "Med",
+        });
+      }
+    }
+
+    // ── F7b: Key / RID Lookup ──
+    {
+      const lookups = allNodes.filter((n) =>
+        (n.extra.includes("lookup") || n.phys === "Key Lookup" || n.phys === "RID Lookup") &&
+        (n.pct >= 5 || n.est >= 100 || (n.rt && n.rt.ActualExecutions >= 1000))
+      );
+      if (lookups.length) {
+        lookups.sort((a, b) => b.pct - a.pct);
+        const top = lookups[0];
+        const sumPct = Math.round(lookups.reduce((a, n) => a + n.pct, 0));
+        const ex = top.rt ? top.rt.ActualExecutions : top.estExecs;
+        const anchors = lookups.map((n) => `${opRef(n, multiStmt)} ${n.objs.length ? baseTableOf(n.objs[0]) : n.phys} (${num(n.est)} rows)`).join("; ");
+        findings.push({
+          id: "F7b", sev: "P1",
+          op: lookups.map((n) => opRef(n, multiStmt)).join(", "),
+          operator: `${top.phys}${top.objs.length ? ` (${baseTableOf(top.objs[0])})` : ""}`,
+          costPct: `${sumPct}%`,
+          estRows: `${num(top.est)} rows`,
+          mechanism: `${lookups.length} lookup(s) (${num(ex)} execs, threshold ≥100 rows or ≥1,000×): ${anchors}`,
+          action: "Add required output/filter columns to nonclustered index INCLUDE list to cover query",
+          conf: "High",
+        });
+      }
+    }
+
+    // ── F8: Residual-filtered or high-row Scan ──
+    {
+      const scans = allNodes.filter((n) => {
+        if (!/Scan$/i.test(n.phys)) return false;
+        const lr = n.rt ? n.rt.ActualLogicalReads : 0;
+        const rr = n.rt ? n.rt.ActualRowsRead : 0;
+        return (n.preds.length > 0 && (n.est >= 100 || lr >= 1000)) || n.est >= 10000 || lr >= 10000 || rr >= 10000;
+      });
+      if (scans.length) {
+        scans.sort((a, b) => ((b.rt ? b.rt.ActualLogicalReads : 0) - (a.rt ? a.rt.ActualLogicalReads : 0)) || (b.pct - a.pct));
+        const top = scans[0];
+        const sumPct = Math.round(scans.reduce((a, n) => a + n.pct, 0));
+        const lr = top.rt ? top.rt.ActualLogicalReads : 0;
+        const anchors = scans.slice(0, 3).map((n) => {
+          const obj = n.objs.length ? baseTableOf(n.objs[0]) : n.phys;
+          return `${opRef(n, multiStmt)} ${obj} (${num(n.est)} rows${n.preds.length ? ", residual filter" : ""})`;
+        }).join("; ") + (scans.length > 3 ? ` (+${scans.length - 3})` : "");
+        findings.push({
+          id: "F8", sev: "P1",
+          op: scans.map((n) => opRef(n, multiStmt)).join(", "),
+          operator: `${top.phys}${top.objs.length ? ` (${baseTableOf(top.objs[0])})` : ""}`,
+          costPct: `${sumPct}%`,
+          estRows: `${num(top.est)} rows`,
+          mechanism: `${scans.length} filtered/large scan(s) (threshold ≥10k rows/pg or filtered scan): ${anchors}` + (lr ? `; ${num(lr)} LR pg (${pagesToMb(lr)})` : ""),
+          action: "Add composite index on equality+inequality filter/join keys or make predicates SARGable",
+          conf: anyActual ? "High" : "Med",
+        });
+      }
+    }
+
+    // ── F9 (v4.1): Nested Loops with (grow/filter/pass) suffix or Parallel Skew ──
+    {
+      const skewNodes = allNodes.filter((n) => n.rt && n.rt.skewPct >= 80);
+      const hotLoops = allNodes.filter((n) => {
+        if (!/Nested Loops/i.test(n.phys)) return false;
+        const outerEst = n.children.length ? n.children[0].est : 0;
+        const innerExecs = n.children.length > 1 && n.children[1].rt ? n.children[1].rt.ActualExecutions : 0;
+        return outerEst >= 1000 || innerExecs >= 1000;
+      });
+      if (skewNodes.length) {
+        const top = skewNodes[0];
+        findings.push({
+          id: "F9", sev: "P1",
+          op: skewNodes.map((n) => opRef(n, multiStmt)).join(", "),
+          operator: `${top.phys} (skew ${top.rt.skewPct}%)`,
+          costPct: `${Math.round(top.pct)}%`,
+          estRows: `${num(top.est)} rows`,
+          mechanism: `${opRef(top, multiStmt)}: ${top.rt.skewPct}% rows on 1/${top.rt.threads} threads (threshold ≥80%)`,
+          action: "Eliminate skewed join/group keys or test lower MAXDOP",
+          conf: "High",
+        });
+      } else if (hotLoops.length) {
+        hotLoops.sort((a, b) => (b.children[0].est - a.children[0].est) || (b.pct - a.pct));
+        const top = hotLoops[0];
+        const outerEst = top.children[0].est;
+        const loopType = top.logical || "Join";
+        const topBeh = loopBehavior(outerEst, top.est);
+        const anchors = hotLoops.slice(0, 4).map((n) => {
+          const oe = n.children[0].est;
+          return `${opRef(n, multiStmt)}: ${num(oe)}→${num(n.est)} (${loopBehavior(oe, n.est)})`;
+        }).join("; ") + (hotLoops.length > 4 ? ` (+${hotLoops.length - 4})` : "");
+        findings.push({
+          id: "F9", sev: "P1",
+          op: hotLoops.map((n) => opRef(n, multiStmt)).join(", "),
+          operator: `Nested Loops (worst: ${opRef(top, multiStmt)} ${loopType}, ${num(outerEst)}→${num(top.est)} (${topBeh}))`,
+          costPct: `${Math.round(top.pct)}%`,
+          estRows: `${num(top.est)} rows`,
+          mechanism: `${hotLoops.length} high-row Nested Loops (outer ≥1,000 rows threshold): ${anchors}`,
+          action: "Ensure inner input is index-seekable on join key or update stats so optimizer evaluates Hash/Merge Join",
+          conf: anyActual ? "High" : "Med",
+        });
+      }
+    }
+
+    // ── F10 (v4.1): Scoped to WHERE/HAVING/JOIN only; action composed strictly from fired sub-patterns (no phantom advice) ──
+    {
+      const quotes = [];
+      let hasNeq = false;
+      let hasNotIn = false;
+      let hasFnWrap = false;
+
+      for (const cl of filterJoinClauses) {
+        const neqSnips = Array.from(cl.text.matchAll(/(?:[A-Za-z_][\w.]*\s*(?:<>|!=)\s*[^\s,;)]+)/g), (m) => m[0]);
+        if (neqSnips.length >= 2) {
+          hasNeq = true;
+          quotes.push(`${cl.kind} \`${neqSnips.slice(0, 3).join(" / ")}\` (${neqSnips.length}× <>/!=, threshold ≥2×)`);
+        }
+        const notIn = cl.text.match(/[A-Za-z_][\w.]*\s+NOT\s+IN\s*\([^)]{1,60}\)/i);
+        if (notIn) {
+          hasNotIn = true;
+          quotes.push(`${cl.kind} \`${flatText(notIn[0])}\``);
+        }
+        const fnWrap = cl.text.match(/\b(?:CONVERT|CAST|YEAR|MONTH|DAY|DATEPART|DATEDIFF|ISNULL|COALESCE|UPPER|LOWER|LTRIM|RTRIM|SUBSTRING|FORMAT)\s*\([^()]{1,60}\)/i);
+        if (fnWrap) {
+          hasFnWrap = true;
+          quotes.push(`${cl.kind} \`${flatText(fnWrap[0])}\``);
+        }
+      }
+      if (!quotes.length) {
+        const predNeq = [];
+        for (const n of allNodes) {
+          for (const pr of n.preds) {
+            const hits = pr.match(/[A-Za-z_][\w.]*\s*(?:<>|!=)\s*[^\s;)]+/g) || [];
+            for (const h of hits) predNeq.push(`${opRef(n, multiStmt)} \`${h}\``);
+          }
+        }
+        if (predNeq.length >= 2) {
+          hasNeq = true;
+          quotes.push(`Predicate <> chain (${predNeq.length}×): ${uniqueList(predNeq).slice(0, 3).join(", ")}`);
+        }
+      }
+      if (quotes.length) {
+        const actions = [];
+        if (hasNeq) actions.push("Rewrite <> / != chains to positive IN/range or filtered index");
+        if (hasNotIn) actions.push("Rewrite NOT IN to null-safe NOT EXISTS");
+        if (hasFnWrap) actions.push("Remove scalar/date functions wrapping indexed columns in WHERE/HAVING/JOIN");
+        findings.push({
+          id: "F10", sev: "P1",
+          op: "SQL",
+          operator: "T-SQL Pattern",
+          costPct: "-",
+          estRows: "-",
+          mechanism: `Non-SARGable WHERE/HAVING/JOIN predicate(s): ${uniqueList(quotes).slice(0, 3).join("; ")}`,
+          action: actions.join("; "),
+          conf: "Med",
+        });
+      }
+    }
+
+    // ── F11: OFFSET/FETCH without unique tiebreaker; note offset 0 ──
+    {
+      const ofMatch = cleanSql.match(/\bOFFSET\s+(@[A-Za-z_]\w*|\d+)\s+ROWS?\s+FETCH\s+(?:NEXT|FIRST)\s+(@[A-Za-z_]\w*|\d+)\s+ROWS?\s+ONLY/i);
+      if (ofMatch) {
+        const offExpr = ofMatch[1];
+        const fetchExpr = ofMatch[2];
+        const obMatch = cleanSql.match(/\bORDER\s+BY\b([\s\S]{1,500}?)\bOFFSET\b/i);
+        const obClause = obMatch ? flatText(obMatch[1]) : "";
+        const obCols = obClause ? obClause.split(",").map((c) => c.trim()).filter(Boolean) : [];
+        const hasUniqueLike = obCols.some((c) => /(?:^|\.)(?:[A-Za-z_]*id|pk_[A-Za-z_]+|rowguid|guid|uuid)(?:\s+(?:asc|desc))?$/i.test(c.replace(/\[|\]/g, "")));
+
+        let isOffsetZero = offExpr === "0";
+        if (!isOffsetZero && offExpr.startsWith("@")) {
+          const pObj = params.find((p) => p.name.toLowerCase() === offExpr.toLowerCase());
+          if (pObj && pObj.rawVal !== null && String(pObj.rawVal).replace(/[()'\s]/g, "") === "0") {
+            isOffsetZero = true;
+          }
+        }
+        const offsetNote = isOffsetZero
+          ? "offset 0 → no deep-paging cost now (scales linearly on later pages)"
+          : (offExpr.startsWith("@")
+              ? `offset \`${offExpr}\` (unknown — if 0, no deep-paging cost now; deep pages scale linearly)`
+              : `offset ${offExpr} rows (deep-paging scan/sort overhead)`);
+
+        if (!hasUniqueLike || obCols.length === 0) {
+          const obQuote = obClause ? `ORDER BY ${obClause.slice(0, 70)}` : "ORDER BY (unspecified)";
+          findings.push({
+            id: "F11", sev: "P1",
+            op: "SQL",
+            operator: "T-SQL Pattern",
+            costPct: "-",
+            estRows: "-",
+            mechanism: `\`${obQuote} OFFSET ${offExpr} FETCH ${fetchExpr}\` lacks unique tiebreaker (threshold: PK/unique col); ${offsetNote}`,
+            action: "Append PK/unique column to ORDER BY for deterministic paging; use keyset pagination if deep pages are queried",
+            conf: "Med",
+          });
+        }
+      }
+    }
+
+    // ── F12: Catalog / index naming anomalies ──
+    {
+      const anomalies = [];
+      const anomalyOps = [];
+      for (const n of allNodes) {
+        for (const o of n.rawObjs) {
+          if (o.index && (/<Name of Missing Index/i.test(o.index) || /^_dta_index_/i.test(o.index))) {
+            anomalies.push(`\`${o.table}.${o.index}\``);
+            anomalyOps.push(opRef(n, multiStmt));
+          }
+        }
+      }
+      for (const st of allStats) {
+        if (/<Name of Missing Index/i.test(st.stat) || /^_dta_index_/i.test(st.stat)) {
+          anomalies.push(`\`${st.obj}.${st.stat}\``);
+        }
+      }
+      const uniqAnom = uniqueList(anomalies);
+      if (uniqAnom.length) {
+        findings.push({
+          id: "F12", sev: "P2",
+          op: anomalyOps.length ? uniqueList(anomalyOps).join(", ") : "Catalog",
+          operator: "Index/Stats Catalog",
+          costPct: "-",
+          estRows: "-",
+          mechanism: `${uniqAnom.length} catalog naming anomaly(ies) (threshold: 0): ${uniqAnom.slice(0, 3).join(", ")}${uniqAnom.length > 3 ? ` (+${uniqAnom.length - 3})` : ""}`,
+          action: "Audit and rename/consolidate template (<Name of Missing Index...>) and _dta_index_ leftovers",
+          conf: "High",
+        });
+      }
+    }
+
+    // ── F13: Plan-level / Parameter / Parallelism / SET / Excessive Memory Grant anomaly ──
+    {
+      const p13Reasons = [];
+      let sev = "P1";
+      const unknownParams = params.filter((p) => p.isUnknown);
+      if (unknownParams.length) {
+        sev = "P0";
+        p13Reasons.push(`${unknownParams.length} unknown @param(s): ${unknownParams.map((p) => `\`${p.name}\``).join(", ")}`);
+      }
+      const sniffParams = statements.flatMap((s) => s.paramList).filter((p) => p.compiled && p.runtime && p.compiled !== p.runtime);
+      if (sniffParams.length) {
+        p13Reasons.push(`parameter sniffing (${sniffParams.map((p) => `\`${p.name}\` compiled=${p.compiled} vs runtime=${p.runtime}`).join(", ")})`);
+      }
+      for (const s of statements) {
+        if (s.nonParallel && s.cost >= 50) {
+          p13Reasons.push(`NonParallelPlanReason=\`${s.nonParallel}\` (cost ${fmtCost(s.cost)} ≥50)`);
+        }
+        if (s.earlyAbort) {
+          p13Reasons.push(`optimizer early abort=\`${s.earlyAbort}\``);
+        }
+        if (s.setOpts) {
+          const badSet = s.setOpts.off.filter((k) => ["ARITHABORT", "ANSI_NULLS", "QUOTED_IDENTIFIER"].includes(k));
+          if (badSet.length) p13Reasons.push(`SET OFF: \`${badSet.join(", ")}\``);
+        }
+        if (s.memGrant && s.memGrant.grantedKb >= 102400 && s.memGrant.usedKb !== null && s.memGrant.usedKb / s.memGrant.grantedKb < 0.10) {
+          p13Reasons.push(`excessive grant ${kbToMb(s.memGrant.grantedKb)} (${Math.round((s.memGrant.usedKb / s.memGrant.grantedKb) * 100)}% used, threshold ≥100 MB & <10%)`);
+        }
+      }
+      if (p13Reasons.length) {
+        findings.push({
+          id: "F13", sev,
+          op: "Plan",
+          operator: "Plan / Parameters",
+          costPct: "-",
+          estRows: "-",
+          mechanism: p13Reasons.join("; "),
+          action: unknownParams.length
+            ? "Supply runtime parameter values + Actual Execution Plan to validate selectivity and memory grant"
+            : "Resolve parallelism blocker, standardize SET options, or use RECOMPILE/OPTIMIZE FOR to fix sniffing/grant",
+          conf: "High",
+        });
+      }
+    }
+
+    const sevRank = { P0: 0, P1: 1, P2: 2, P3: 3 };
+    const idOrder = (id) => {
+      const m = id.match(/^F(\d+)([a-z]?)$/i);
+      return m ? parseInt(m[1], 10) * 10 + (m[2] ? m[2].charCodeAt(0) - 96 : 0) : 999;
+    };
+    findings.sort((a, b) => (sevRank[a.sev] - sevRank[b.sev]) || (idOrder(a.id) - idOrder(b.id)));
+    return { findings, meta };
+  }
+
+  // ───────────────────────── Database-name redaction ─────────────────────────
+  const SYSTEM_DBS = new Set(["master", "model", "msdb", "tempdb", "mssqlsystemresource", "resource"]);
+
+  function escRe(s) { return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"); }
+  function unXml(s) {
+    return s.replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&");
+  }
+  function dbToken(name) { return name.slice(0, 3) + "Redacted"; }
+
+  function collectDbNames(sqlText, xmlText) {
+    const names = new Map();
+    const add = (raw) => {
+      let n = unXml(String(raw || "")).trim();
+      if (n.startsWith("[") && n.endsWith("]")) n = n.slice(1, -1).replace(/\]\]/g, "]");
+      if (!n || SYSTEM_DBS.has(n.toLowerCase())) return;
+      if (!names.has(n.toLowerCase())) names.set(n.toLowerCase(), n);
+    };
+    if (xmlText) {
+      for (const m of xmlText.matchAll(/\bDatabase\s*=\s*"([^"]*)"/g)) add(m[1]);
+      for (const m of xmlText.matchAll(/\bDatabase\s*=\s*'([^']*)'/g)) add(m[1]);
+    }
+    if (sqlText) {
+      for (const m of sqlText.matchAll(/\bUSE\s+(\[[^\]]+\]|[A-Za-z_][\w$#@]*)/gi)) add(m[1]);
+      for (const m of sqlText.matchAll(/(\[[^\]]+\])\s*\.\s*(?:\[[^\]]*\])?\s*\.\s*\[/g)) add(m[1]);
+    }
+    return Array.from(names.values());
+  }
+
+  function redactDbNames(md, sqlText, xmlText, enabled) {
+    if (!enabled) return { md, count: 0, collision: null };
+    const list = collectDbNames(sqlText, xmlText).sort((a, b) => b.length - a.length);
+    if (!list.length) return { md, count: 0, collision: null };
+    let out = md, count = 0;
+    const seen = new Map(), collisions = [];
+    for (const name of list) {
+      const tok = dbToken(name);
+      const prev = seen.get(tok.toLowerCase());
+      if (prev && prev.toLowerCase() !== name.toLowerCase()) collisions.push(`${prev} / ${name}`);
+      else seen.set(tok.toLowerCase(), name);
+      const re = escRe(name);
+      out = out.replace(new RegExp("\\[" + re + "\\]", "gi"), () => { count++; return "[" + tok + "]"; });
+      out = out.replace(new RegExp("(?<![\\w@#$.\\]\\[])" + re + "(?=\\.(?:\\[[^\\]]*\\]|[A-Za-z_][\\w$#@]*)?\\.[\\[A-Za-z_])", "gi"), () => { count++; return tok; });
+      out = out.replace(new RegExp("(\\bUSE\\s+)" + re + "(?![\\w$#@])", "gi"), (_, p) => { count++; return p + tok; });
+    }
+    return { md: out, count, collision: collisions.length ? collisions.join("; ") : null };
+  }
+
+  // ───────────────────────── v4.1 Trust, Evidence, Parity & Dedup Self-Check ─────────────────────────
+  function verifyV41Invariants(md, allSqlVars, findings, verdictLine, meta) {
+    const errors = [];
+    // T1-1: Parameters cannot say None if SQL/XML references @vars
+    const paramSec = md.split("## Parameters")[1]?.split("\n## ")[0] || "";
+    if (allSqlVars.length > 0 && /^\s*None\b/m.test(paramSec)) {
+      errors.push("T1-1: ## Parameters reported None while SQL references @vars.");
+    }
+// T1-2: Check Memory grant value cell only (exclude threshold/note column & gate text)
+    const metaSec = md.split("## Plan metadata")[1]?.split("\n## ")[0] || "";
+    for (const ln of metaSec.split("\n")) {
+      if (!ln.startsWith("|") || /^\|[\s:-]+\|$/.test(ln) || /^v4\.1 Gate warning:/i.test(ln)) continue;
+      const cols = ln.split("|").slice(1, -1).map((c) => c.trim());
+      let valCell = "";
+      if (/^Memory grant$/i.test(cols[0])) valCell = cols[1] || "";
+      else if (/^S\d+$/i.test(cols[0])) valCell = cols[cols.length - 1] || "";
+      if (valCell && /\b0 KB\b(?!\s*\/\s*absent)/i.test(valCell)) {
+        errors.push("T1-2: Bare 0 KB memory grant detected.");
+        break;
+      }
+    }
+    // T1-3: TL;DR verdict must not restate a Findings row verbatim
+    for (const f of findings) {
+      if (f.mechanism && f.mechanism.length > 15 && verdictLine.includes(f.mechanism)) {
+        errors.push(`T1-3: TL;DR verdict restated ${f.id} mechanism verbatim.`);
+      }
+      if (f.action && f.action.length > 15 && verdictLine.includes(f.action)) {
+        errors.push(`T1-3: TL;DR verdict restated ${f.id} action verbatim.`);
+      }
+    }
+    // G1-1: Every finding must carry inline evidence (anchor pair, quoted pattern, #op, or @var)
+    for (const f of findings) {
+      const hasEvidence = /#\d+|→|`|@|mod=|SpoolType|MemoryGrantInfo/.test(f.mechanism);
+      if (!hasEvidence) {
+        errors.push(`G1-1: ${f.id} fired without inline anchor/quoted evidence.`);
+      }
+    }
+    // G3-1: StatsUsage table must appear at most once (Appendix only)
+    const negSec = md.split("## Negative info")[1]?.split("\n## ")[0] || "";
+    if (/###\s+StatsUsage/i.test(negSec)) {
+      errors.push("G3-1: Duplicate StatsUsage table found in ## Negative info.");
+    }
+    // G4-1: Findings row count must match recomputed count
+    const findSec = md.split("## Findings")[1]?.split("\n## ")[0] || "";
+    const dataRows = findSec.split("\n").filter((ln) => /^\| F\d+/.test(ln)).length;
+    if (dataRows !== findings.length) {
+      errors.push(`G4-1: Findings table has ${dataRows} rows but ${findings.length} rules fired.`);
+    }
+	// v4.1-1: No cross-section contradiction between F6b (cosmetic) and ## Warnings
+    const warnSec = md.split("## Warnings")[1]?.split("\n## ")[0] || "";
+    for (const ln of warnSec.split("\n")) {
+      if (!ln.startsWith("|") || /^\|[\s:-]+\|$/.test(ln) || /^v4\.1 Gate warning:/i.test(ln)) continue;
+      if (/Cardinality\s*Estimate/i.test(ln) && /Blocks index seek/i.test(ln)) {
+        errors.push("v4.1-1: ## Warnings contradicts F6b (Cardinality Estimate labeled 'Blocks index seek').");
+        break;
+      }
+    }
+    // v4.1-2: Root cause hypothesis anchor must appear in F2a's displayed anchors
+    if (meta && meta.hypothesisAnchors && meta.hypothesisAnchors.length && meta.f2aTopShown && meta.f2aTopShown.length) {
+      const f2aRow = findSec.split("\n").find((ln) => /^\| F2a\b/.test(ln)) || "";
+      const primaryAnchor = meta.hypothesisAnchors[0].anchor;
+      if (f2aRow && !f2aRow.includes(primaryAnchor)) {
+        errors.push(`v4.1-2: Hypothesis anchor ${primaryAnchor} missing from F2a displayed top-4.`);
+      }
+    }
+    return errors;
+  }
+
+  // ───────────────────────── Generic non-ShowPlan XML ─────────────────────────
+  function genericXmlMd(root, name) {
+    const L = [`# ${name}`, "", "| depth | tag | attributes | text |", "|---:|---|---|---|"];
+    function rec(el, d) {
+      const attrs = Array.from(el.attributes).map((a) => `${a.name}=${a.value}`).join(" ");
+      const txt = Array.from(el.childNodes)
+        .filter((n) => n.nodeType === 3)
+        .map((n) => n.nodeValue.trim())
+        .filter(Boolean)
+        .join(" ");
+      L.push(`| ${d} | \`${cell(tag(el))}\` | ${cell(attrs) || "-"} | ${cell(txt) || "-"} |`);
+      for (let i = 0; i < el.children.length; i++) rec(el.children[i], d + 1);
+    }
+    rec(root, 0);
+    return L.join("\n") + "\n";
+  }
+
+  // ───────────────────────── Compact YAML (LLM) Serializer ─────────────────────────
+  function stripMd(s) {
+    return flatText(String(s || "").replace(/`/g, "").replace(/\*\*([^*]+)\*\*/g, "$1"));
+  }
+
+  function yVal(v) {
+    if (v === null || v === undefined) return "null";
+    if (typeof v === "number" || typeof v === "boolean") return String(v);
+    const s = stripMd(v);
+    if (!s) return '""';
+    if (/^(?:true|false|null|~|-?\d+(?:\.\d+)?)$/i.test(s) || /[:#\[\]{},&*!|>'"%@`\n]|^\s|\s$/.test(s)) {
+      return JSON.stringify(s);
+    }
+    return s;
+  }
+
+  function yFlow(obj) {
+    const parts = [];
+    for (const [k, v] of Object.entries(obj)) {
+      if (v === null || v === undefined || v === "" || (Array.isArray(v) && !v.length)) continue;
+      if (Array.isArray(v)) {
+        parts.push(`${k}: [${v.map(yVal).join(", ")}]`);
+      } else {
+        parts.push(`${k}: ${yVal(v)}`);
+      }
+    }
+    return `{${parts.join(", ")}}`;
+  }
+
+  function yBlock(lines, key, text, indent = "") {
+    lines.push(`${indent}${key}: |`);
+    for (const ln of String(text || "").split("\n")) {
+      lines.push(`${indent}  ${ln}`);
+    }
+  }
+
+  function buildYamlSqlOnly(title, sqlName, sqlInfo) {
+    const Y = [];
+    Y.push(`packet: ${yVal(title)}`);
+    Y.push(`inputs: [${yVal(sqlName)}]`);
+    Y.push(`plan: none`);
+    Y.push(`sql_profile: ${yFlow({
+      lines: sqlInfo.lines,
+      chars: sqlInfo.chars,
+      batches: sqlInfo.batches,
+      ctes: sqlInfo.ctes,
+      temp_tables: sqlInfo.tempTables,
+      table_vars: sqlInfo.tableVars,
+      objects: sqlInfo.objects,
+      patterns: sqlInfo.signals,
+    })}`);
+    yBlock(Y, "sql", sqlInfo.cleaned);
+    return Y.join("\n").trim() + "\n";
+  }
+
+  function buildYamlPacket(c) {
+    const Y = [];
+    Y.push(`packet: ${yVal(c.title)}`);
+    Y.push(`inputs: [${c.inputsRaw.map(yVal).join(", ")}]`);
+    Y.push(`plan: ${yFlow({
+      type: c.planType,
+      sql_server: c.plan.build,
+      showplan: c.plan.version,
+      stmts: c.stmts.length,
+      total_stmts: c.plan.nTotal,
+      est_cost: Number(c.totalCost.toFixed(2)),
+      ctfp_mult: Number(c.ctfpMult),
+      cpu_ms: c.hasTime ? Math.round(c.totalCpu) : null,
+      ela_ms: c.hasTime ? Math.round(c.totalEla) : null,
+      lr_pg: c.anyActual ? Math.round(c.totalLr) : null,
+      pr_pg: c.anyActual && c.totalPr ? Math.round(c.totalPr) : null,
+    })}`);
+
+    if (c.topHot) {
+      Y.push(`top_op: ${yFlow({
+        op: opRef(c.topHot, c.multiStmt),
+        phys: c.topHot.phys,
+        obj: c.topHot.objs.length ? baseTableOf(c.topHot.objs[0]) : null,
+        pct: Math.round(c.topHot.pct),
+        cost: Number(c.topHot.own.toFixed(2)),
+        est: Math.round(c.topHot.est),
+        act: c.topHot.rt ? Math.round(c.topHot.rt.ActualRows) : null,
+        lr: c.topHot.rt ? Math.round(c.topHot.rt.ActualLogicalReads) : null,
+      })}`);
+    }
+
+    Y.push(`verdict: ${yVal(c.verdictLine)}`);
+    Y.push(`hypothesis: ${yVal(c.hypothesisText)}`);
+
+    if (c.findings.length) {
+      Y.push("findings:");
+      for (const f of c.findings) {
+        Y.push(`  - ${yFlow({
+          id: f.id,
+          sev: f.sev,
+          op: f.op,
+          operator: f.operator,
+          pct: f.costPct !== "-" ? f.costPct : null,
+          est: f.estRows !== "-" ? f.estRows : null,
+          mech: f.mechanism,
+          act: f.action,
+          conf: f.conf,
+        })}`);
+      }
+    } else {
+      Y.push("findings: []");
+    }
+
+    Y.push(`blockers: ${yFlow(c.blockers)}`);
+
+    if (c.params.length) {
+      Y.push("params:");
+      for (const p of c.params) {
+        Y.push(`  - ${yFlow({ var: p.name, type: p.type !== "-" ? p.type : null, role: p.role, val: p.value })}`);
+      }
+    } else {
+      Y.push("params: []");
+    }
+
+    Y.push("plan_meta:");
+    for (const s of c.stmts) {
+      const setOff = s.setOpts && s.setOpts.off.length ? s.setOpts.off : null;
+      Y.push(`  - ${yFlow({
+        stmt: c.multiStmt ? `S${s.stmtIdx}` : null,
+        type: c.multiStmt ? s.stmtType : null,
+        dop: s.dop !== null ? s.dop : "absent",
+        non_parallel: s.nonParallel || null,
+        ce: s.ce || "absent",
+        opt: s.optLevel || "absent",
+        early_abort: s.earlyAbort || null,
+        compile_ms: s.compileTime !== null ? Number(s.compileTime) : null,
+        compile_cpu_ms: s.compileCpu !== null ? Number(s.compileCpu) : null,
+        set_off: setOff,
+        mem_grant: formatMemGrant(s.memGrant),
+      })}`);
+    }
+
+    if (c.rollupRows.length) {
+      Y.push("rollup:");
+      if (c.meta.hasSpool) Y.push("  # est inside spool = per-iteration, not global");
+      for (const [obj, r] of c.rollupRows) {
+        Y.push(`  - ${yFlow({
+          obj,
+          ops: Array.from(r.ops).sort(),
+          est: Math.round(r.est),
+          ids: r.opIds,
+          pct: Math.round(r.pct),
+          execs: c.anyActual ? Math.round(r.execs) : null,
+          act: c.anyActual ? Math.round(r.act) : null,
+          read: c.anyActual ? Math.round(r.read) : null,
+          lr: c.anyActual ? Math.round(r.lr) : null,
+          pr: c.anyActual && r.pr ? Math.round(r.pr) : null,
+          cpu_ms: c.anyActual ? Math.round(r.cpu) : null,
+        })}`);
+      }
+    }
+
+    if (c.warnRows.length) {
+      Y.push("warnings:");
+      for (const w of c.warnRows) {
+        Y.push(`  - ${yFlow({ src: w.src, warn: w.warn, cons: w.cons })}`);
+      }
+    } else {
+      Y.push("warnings: []");
+    }
+
+    Y.push(`neg_info: ${yFlow({
+      missing_idx: c.allMI.length ? c.allMI : "absent",
+      stats: c.hasSU ? `${c.allStats.length} total (${c.flaggedStats.length} flagged)` : "absent",
+      waits: c.hasWaits ? (c.allWaits.length ? c.allWaits.slice(0, 8) : "0 ms") : (c.anyActual ? "absent" : "n/a"),
+      time_stats: c.hasTime ? `CPU ${num(c.totalCpu)} ms, Ela ${num(c.totalEla)} ms` : (c.anyActual ? "absent" : "n/a"),
+    })}`);
+
+    if (c.allNodes.length) {
+      Y.push("ops: |");
+      for (const n of c.allNodes) {
+        const rt = n.rt;
+        const pad = "  ".repeat(n.depth + 1);
+        const opName = n.phys + (n.logical && n.logical !== n.phys ? ` [${n.logical}]` : "");
+        const objStr = n.objs.length ? ` ${n.objs.join("; ")}` : "";
+        const estVal = Math.abs(n.est) >= 100 || n.est === Math.trunc(n.est)
+          ? Math.round(n.est)
+          : Number(n.est.toPrecision(3));
+        const metrics = [`${Math.round(n.pct)}%`, `est ${estVal}`];
+        if (rt) {
+          metrics.push(`act ${Math.round(rt.ActualRows)}`, `ex ${Math.round(rt.ActualExecutions)}`);
+          if (rt.ActualRowsRead) metrics.push(`rd ${Math.round(rt.ActualRowsRead)}`);
+          if (rt.ActualLogicalReads) metrics.push(`lr ${Math.round(rt.ActualLogicalReads)}`);
+          if (rt.ActualPhysicalReads) metrics.push(`pr ${Math.round(rt.ActualPhysicalReads)}`);
+          if (rt.ActualCPUms) metrics.push(`cpu ${Math.round(rt.ActualCPUms)}ms`);
+          if (rt.ela) metrics.push(`ela ${Math.round(rt.ela)}ms`);
+        }
+        const flags = n.extra.slice();
+        if (n.parallel) flags.push("parallel");
+        if (n.spoolType) flags.push(`spool:${n.spoolType}`);
+        if (rt && (rt.ActualRebinds > 1 || rt.ActualRewinds > 1)) {
+          flags.push(`reb:${Math.round(rt.ActualRebinds)}/rew:${Math.round(rt.ActualRewinds)}`);
+        }
+        if (flags.length) metrics.push(flags.join(","));
+        const tails = [];
+        if (n.seek.length) tails.push(`seek: ${n.seek.join(" ; ")}`);
+        if (n.preds.length) tails.push(`pred: ${n.preds.join(" ; ")}`);
+        if (n.warns.length) tails.push(`warn: ${n.warns.join(", ")}`);
+        const tailStr = tails.length ? ` | ${tails.join(" | ")}` : "";
+        Y.push(`${pad}${flatText(`${opRef(n, c.multiStmt)} ${opName}${objStr} (${metrics.join(", ")})${tailStr}`)}`);
+      }
+    } else {
+      Y.push("ops: []");
+    }
+
+    if (c.hasSU && c.flaggedStats.length) {
+      Y.push("stats_flagged:");
+      if (c.healthyStatsCount > 0) Y.push(`  # ${c.healthyStatsCount} healthy stats omitted`);
+      for (const u of c.flaggedStats) {
+        Y.push(`  - ${yFlow({
+          obj: u.obj,
+          stat: u.stat,
+          mod: u.modCount !== null ? Math.round(u.modCount) : null,
+          samp: u.samplingPct !== null ? Number(u.samplingPct.toFixed(1)) : null,
+          upd: u.lastUpdate,
+        })}`);
+      }
+    }
+
+    if (c.sqlInfo) {
+      yBlock(Y, "sql", c.sqlInfo.cleaned);
+    }
+    if (!c.sqlInfo || c.keepPlanSql) {
+      if (c.multiStmt) {
+        Y.push("xml_sql:");
+        for (const s of c.stmts) {
+          Y.push(`  - stmt: S${s.stmtIdx}`);
+          yBlock(Y, "text", s.stmtText, "    ");
+        }
+      } else if (c.stmts.length) {
+        yBlock(Y, "xml_sql", c.stmts[0].stmtText);
+      }
+    }
+
+    return Y.join("\n").trim() + "\n";
+  }
+
+  // ───────────────────────── Packet Builder (v4) ─────────────────────────
+  function buildOutput() {
+    clearAlert();
+    const keepPlanSql = document.getElementById("optKeepPlanSql").checked;
+    const redactOn = document.getElementById("optRedactDb").checked;
+
+    if (!state.sql && !state.xml) {
+      const isYaml = state.fmt === "yaml";
+      state.md = "";
+      document.getElementById("rawOut").value = "";
+      document.getElementById("previewOut").innerHTML = "";
+      document.getElementById("btnCopy").disabled = true;
+      document.getElementById("btnDownload").disabled = true;
+      document.getElementById("btnCopy").textContent = isYaml ? "Copy YAML" : "Copy Markdown";
+      document.getElementById("btnDownload").textContent = isYaml ? "Download .yaml" : "Download .md";
+      document.getElementById("tabRaw").textContent = isYaml ? "Raw YAML" : "Raw Markdown";
+      document.getElementById("statsBar").textContent = `Upload a .sql and/or .sqlplan/.xml file to generate ${isYaml ? "YAML" : "Markdown"}.`;
+      return;
+    }
+
+    try {
+      const sqlInfo = state.sql ? analyzeSql(state.sql.text) : null;
+      const plan = state.xml ? parseShowPlan(state.xml.text) : null;
+
+      if (plan && !plan.isShowPlan && !sqlInfo) {
+        const md = genericXmlMd(plan.root, state.xml.name);
+        applyRenderedMd(md, 0);
+        return;
+      }
+
+      const title = stripExt(state.sql ? state.sql.name : state.xml.name);
+      state.outName = `${title}_tuning.${state.fmt === "yaml" ? "yaml" : "md"}`;
+
+      // SQL-only fallback
+      if (!plan || !plan.isShowPlan) {
+        const L = [
+          `# SQL Tuning Packet — ${title}`,
+          `- **Inputs:** \`${state.sql.name}\` (no execution plan XML uploaded)`,
+          "",
+          "## SQL Source",
+          `- **Profile:** ${sqlInfo.lines} lines | ${num(sqlInfo.chars)} chars | ${sqlInfo.batches} batch(es)` +
+            (sqlInfo.ctes.length ? ` | CTEs (${sqlInfo.ctes.length}): ${sqlInfo.ctes.join(", ")}` : "") +
+            (sqlInfo.tempTables.length ? ` | temp: ${sqlInfo.tempTables.join(", ")}` : "") +
+            (sqlInfo.tableVars.length ? ` | table vars: ${sqlInfo.tableVars.join(", ")}` : ""),
+          sqlInfo.objects.length ? `- **Objects (${sqlInfo.objects.length}):** ${sqlInfo.objects.map((o) => `\`${o}\``).join(", ")}` : null,
+          sqlInfo.signals.length ? `- **Static patterns:** ${sqlInfo.signals.join(", ")}` : null,
+          "",
+          "```sql",
+          sqlInfo.cleaned,
+          "```",
+        ].filter((x) => x !== null);
+        const rawSqlOnly = state.fmt === "yaml"
+          ? buildYamlSqlOnly(title, state.sql.name, sqlInfo)
+          : L.join("\n").trim() + "\n";
+        const red = redactDbNames(rawSqlOnly, state.sql.text, "", redactOn);
+        if (red.collision) showAlert("Redaction note: shared 3-char prefix: " + red.collision, "warn");
+        applyRenderedMd(red.md, 0);
+        return;
+      }
+
+      const stmts = plan.statements;
+      const multiStmt = stmts.length > 1;
+      const anyActual = stmts.some((s) => s.actual);
+      const planType = anyActual ? "Actual" : "Estimated";
+      const totalCost = stmts.reduce((a, s) => a + s.cost, 0);
+      const ctfpMult = (totalCost / 50).toFixed(1);
+      const totalLr = stmts.reduce((a, s) => a + s.totLr, 0);
+      const totalPr = stmts.reduce((a, s) => a + s.totPr, 0);
+      const totalCpu = stmts.reduce((a, s) => a + (s.timeStats ? s.timeStats.cpuMs : 0), 0);
+      const totalEla = stmts.reduce((a, s) => a + (s.timeStats ? s.timeStats.elaMs : 0), 0);
+      const hasTime = stmts.some((s) => s.timeStats !== null);
+
+      const allNodes = stmts.flatMap((s) => s.nodes);
+      const topHot = allNodes.slice().sort((a, b) => (b.pct - a.pct) || ((b.rt ? b.rt.ActualLogicalReads : 0) - (a.rt ? a.rt.ActualLogicalReads : 0)))[0] || null;
+
+      // StatsUsage collection & T3 pruning (mod > 500 or samp < 20%, sorted mod desc)
+      const hasSU = stmts.some((s) => s.statsUsage !== null);
+      const allStats = stmts.flatMap((s) => s.statsUsage || []).slice().sort((a, b) => {
+        const md = (b.modCount ?? -1) - (a.modCount ?? -1);
+        if (md !== 0) return md;
+        return (a.samplingPct ?? 999) - (b.samplingPct ?? 999);
+      });
+      const flaggedStats = allStats.filter((u) =>
+        (u.modCount !== null && u.modCount > 500) || (u.samplingPct !== null && u.samplingPct < 20)
+      );
+      const healthyStatsCount = allStats.length - flaggedStats.length;
+
+      const params = buildParameters(sqlInfo, stmts);
+      const unknownParams = params.filter((p) => p.isUnknown).map((p) => p.name);
+      const { findings, meta } = buildRuleFindings(sqlInfo, stmts, params, allStats, flaggedStats, topHot);
+
+      // Recompute exact finding counts from actual rows
+      const firedCount = findings.length;
+      const p0Cnt = findings.filter((f) => f.sev === "P0").length;
+      const p1Cnt = findings.filter((f) => f.sev === "P1").length;
+      const p2Cnt = findings.filter((f) => f.sev === "P2").length;
+      const p3Cnt = findings.filter((f) => f.sev === "P3").length;
+      const sevBreakdown = [
+        p0Cnt ? `${p0Cnt} P0` : null,
+        p1Cnt ? `${p1Cnt} P1` : null,
+        p2Cnt ? `${p2Cnt} P2` : null,
+        p3Cnt ? `${p3Cnt} P3` : null,
+      ].filter(Boolean).join(", ");
+
+ // Collect Warnings (inherits F6b ownership so Warnings never contradicts Findings)
+      const f6bSet = new Set(meta.f6bExprs || []);
+      const warnRows = [];
+      for (const s of stmts) {
+        const sPrefix = multiStmt ? `S${s.stmtIdx} ` : "";
+        for (const w of s.planWarns) {
+          warnRows.push({ src: `${sPrefix}Plan`, warn: w, cons: warningConsequence(w, f6bSet) });
+        }
+        if (s.memGrant && s.memGrant.grantedKb >= 102400 && s.memGrant.usedKb !== null && s.memGrant.usedKb / s.memGrant.grantedKb < 0.10) {
+          const pctUsed = Math.round((s.memGrant.usedKb / s.memGrant.grantedKb) * 100);
+          warnRows.push({
+            src: `${sPrefix}Plan`,
+            warn: `ExcessiveMemoryGrant (granted ${kbToMb(s.memGrant.grantedKb)}, used ${kbToMb(s.memGrant.usedKb)}, ${pctUsed}%, threshold ≥100 MB & <10% used)`,
+            cons: warningConsequence("ExcessiveMemoryGrant"),
+          });
+        }
+        for (const p of s.paramList) {
+          if (p.compiled && p.runtime && p.compiled !== p.runtime) {
+            warnRows.push({
+              src: `${sPrefix}Param ${p.name}`,
+              warn: `ParameterSniffing (compiled=${p.compiled} vs runtime=${p.runtime})`,
+              cons: warningConsequence("ParameterSniffing"),
+            });
+          }
+        }
+        for (const n of s.nodes) {
+          const ref = opRef(n, multiStmt);
+		for (const w of n.warns) {
+            warnRows.push({ src: `${ref} ${n.phys}`, warn: w, cons: warningConsequence(w, f6bSet) });
+          }
+          for (const txt of n.seek.concat(n.preds)) {
+            if (txt.includes("CONVERT_IMPLICIT")) {
+              warnRows.push({
+                src: `${ref} ${n.phys}`,
+                warn: `CONVERT_IMPLICIT: ${txt}`,
+                cons: warningConsequence("CONVERT_IMPLICIT"),
+              });
+            }
+          }
+          if (n.rt && n.rt.skewPct) {
+            warnRows.push({
+              src: `${ref} ${n.phys}`,
+              warn: `ParallelSkew (${n.rt.skewPct}% rows on 1/${n.rt.threads} threads, threshold ≥80%)`,
+              cons: warningConsequence("ParallelSkew"),
+            });
+          }
+        }
+      }
+
+      const L = [];
+      const inputs = [];
+      if (state.sql) inputs.push(`\`${state.sql.name}\``);
+      if (state.xml) inputs.push(`\`${state.xml.name}\``);
+      L.push(`# SQL Tuning Packet — ${title}`);
+      L.push(
+        `- **Inputs:** ${inputs.join(", ")} | **Plan:** ${planType}` +
+        (plan.build ? ` | **SQL Server:** ${plan.build}` : "") +
+        (plan.version ? ` (ShowPlan v${plan.version})` : "")
+      );
+
+      // ────────── 1. ## TL;DR (G4: CTFP ratio, concrete target verdict, recomputed counts) ──────────
+      L.push("", "## TL;DR");
+      const actualSummary = anyActual
+        ? `Actual: ${hasTime ? `CPU ${num(totalCpu)} ms, Elapsed ${num(totalEla)} ms (threshold ≥1,000 ms), ` : ""}Total LR ${num(totalLr)} pg (${pagesToMb(totalLr)}, threshold ≥10,000 pg)${totalPr ? `, PR ${num(totalPr)} pg` : ""}`
+        : "Actuals: n/a — estimated plan";
+      L.push(
+        `- **Statements:** ${stmts.length} with plan (${plan.nTotal} total) | **Est Cost:** ${fmtCost(totalCost)} (${ctfpMult}× default CTFP 50) | **${actualSummary}**`
+      );
+      if (topHot) {
+        const hotObj = topHot.objs.length ? ` on \`${baseTableOf(topHot.objs[0])}\`` : "";
+        const hotRt = topHot.rt
+          ? ` | act ${num(topHot.rt.ActualRows)} rows, ${num(topHot.rt.ActualLogicalReads)} LR pg`
+          : ` | est ${num(topHot.est)} rows`;
+        L.push(
+          `- **Top Hot Operator:** \`${opRef(topHot, multiStmt)} ${topHot.phys}\`${hotObj} — ${Math.round(topHot.pct)}% (threshold ≥10%, ${fmtCost(topHot.own)} cost units)${hotRt}`
+        );
+      } else {
+        L.push("- **Top Hot Operator:** none (0 RelOp nodes)");
+      }
+
+      // G4 + v4.1: Concrete targets (prioritize dynamic ORDER BY param like @orderBy, unknown params, stats tables, objects, top operator)
+      const concreteTargets = [];
+      if (meta.dynamicOrderByParam) {
+        concreteTargets.push(`dynamic ORDER BY param \`${meta.dynamicOrderByParam}\` (drives CASE ORDER BY)`);
+      }
+      if (unknownParams.length) {
+        const orderedUnknown = meta.dynamicOrderByParam
+          ? [meta.dynamicOrderByParam, ...unknownParams.filter((p) => p.toLowerCase() !== meta.dynamicOrderByParam.toLowerCase())]
+          : unknownParams;
+        const shown = orderedUnknown.slice(0, 4);
+        concreteTargets.push(`unknown params (${shown.map((p) => `\`${p}\``).join(", ")}${orderedUnknown.length > 4 ? ` +${orderedUnknown.length - 4}` : ""})`);
+      }
+      if (meta.flaggedStatTables.length) {
+        concreteTargets.push(`stale stats on ${meta.flaggedStatTables.slice(0, 3).map((x) => `\`${x.table}\``).join(", ")}`);
+      }
+      if (meta.multiHitTables.length) {
+        concreteTargets.push(`repeated hits on ${meta.multiHitTables.slice(0, 2).map((x) => `\`${x.table}\` (${x.count}×)`).join(", ")}`);
+      }
+      if (topHot) {
+        const hotLbl = topHot.objs.length ? `\`${opRef(topHot, multiStmt)} ${topHot.phys}\` on \`${baseTableOf(topHot.objs[0])}\`` : `\`${opRef(topHot, multiStmt)} ${topHot.phys}\``;
+        concreteTargets.push(hotLbl);
+      }
+      const verdictLine = firedCount
+        ? `${firedCount} findings fired (${sevBreakdown}) targeting ${concreteTargets.join("; ")}; ${anyActual ? "execute P0/P1 actions and re-measure IO/CPU" : "confirm with Actual Execution Plan + runtime values before rewriting"}.`
+        : `0 findings fired; ${anyActual ? "plan is clean within default thresholds" : "estimated plan only — confirm with Actual Execution Plan"}.`;
+      L.push(`- **Verdict:** ${verdictLine}`);
+
+      // ────────── 2. ## Root cause hypothesis (v4.1: 2 sentences from shallowest non-spool F2a anchor in sort path) ──────────
+      L.push("", "## Root cause hypothesis");
+      let hypothesisText = "";
+      if (meta.hypothesisAnchors.length) {
+        const primary = meta.hypothesisAnchors[0];
+        const hypList = meta.hypothesisAnchors.map((x) => `${x.anchor} (${x.node.phys}${x.node.insideSpool ? ", inside spool" : ""})`).join(" and ");
+        const hotRef = topHot ? `\`${opRef(topHot, multiStmt)} ${topHot.phys}\` (${Math.round(topHot.pct)}% cost)` : "downstream blocking operators";
+        const s1 = `Row amplification at ${hypList} inflates the stream feeding ${hotRef}${primary.node.insideSpool ? " (per-iteration inside spool)" : ""}.`;
+        const drivers = [];
+        if (meta.dynamicOrderByParam) drivers.push(`dynamic CASE ORDER BY on \`${meta.dynamicOrderByParam}\``);
+        if (meta.flaggedStatTables.length) drivers.push(`stale/low-sample stats on ${meta.flaggedStatTables.slice(0, 2).map((x) => `\`${x.table}\``).join(" / ")}`);
+        if (unknownParams.length) drivers.push(`unobserved runtime values for ${unknownParams.slice(0, 3).map((p) => `\`${p}\``).join(", ")}`);
+        if (meta.multiHitTables.length) drivers.push(`repeated access to \`${meta.multiHitTables[0].table}\` (${meta.multiHitTables[0].count}×)`);
+        const driverStr = drivers.length ? drivers.join(" and ") : "unindexed join/filter boundaries";
+        const s2 = `Because ${driverStr} prevent reliable cardinality and memory-grant sizing, ${anyActual ? "pre-aggregating the fan-out branch and refreshing stats should cut total work first" : "capturing an Actual Execution Plan with runtime parameters is required to confirm whether the fan-out and sort grant spill in production"}.`;
+        hypothesisText = `${s1} ${s2}`;
+        L.push(hypothesisText);
+      } else {
+        const hotRef = topHot
+          ? `\`${opRef(topHot, multiStmt)} ${topHot.phys}\`${topHot.objs.length ? ` on \`${baseTableOf(topHot.objs[0])}\`` : ""} (${Math.round(topHot.pct)}% cost)`
+          : "the primary scan/sort path";
+        const s1 = `No ≥3× intermediate fan-out anchor fired; estimated work is concentrated in ${hotRef}.`;
+        const s2 = anyActual
+          ? `Addressing the highest-severity P0/P1 item on ${topHot && topHot.objs.length ? `\`${baseTableOf(topHot.objs[0])}\`` : "the top operator"} directly targets the dominant runtime bottleneck.`
+          : `Capture an Actual Execution Plan with runtime parameters to confirm actual row counts, logical reads, and memory grant behavior before applying rewrites.`;
+        hypothesisText = `${s1} ${s2}`;
+        L.push(hypothesisText);
+      }
+
+      // ────────── 3. ## Findings (T2 + G1 + G2 + G4 conf legend) ──────────
+      L.push("", "## Findings");
+      L.push("_Confidence (`conf`): **High** = direct XML/SQL evidence; **Med** = estimated-plan or heuristic pattern (confirm with actuals); **Low** = indirect signal._");
+      if (firedCount) {
+        L.push("| ID | Sev | #op | operator | cost% | est rows | mechanism | action | conf |");
+        L.push("|---|---|---|---|---:|---:|---|---|---|");
+        for (const f of findings) {
+          L.push(
+            `| ${cell(f.id)} | ${cell(f.sev)} | ${cell(f.op)} | ${cell(f.operator)} | ${cell(f.costPct)} | ${cell(f.estRows)} | ${cell(f.mechanism)} | ${cell(f.action)} | ${cell(f.conf)} |`
+          );
+        }
+        L.push(`- **Rules fired:** ${firedCount} (${findings.map((f) => f.id).join(", ")})`);
+      } else {
+        L.push("None (0 rules fired).");
+      }
+
+      // ────────── 4. ## Blockers/Missing ──────────
+      L.push("", "## Blockers/Missing");
+      const xmlTruncated = stmts.some((s) => looksTruncatedSql(s.stmtText));
+      const sqlBlocker = state.sql
+        ? `complete (\`${state.sql.name}\`, ${sqlInfo.lines} lines, ${num(sqlInfo.chars)} chars)`
+        : (xmlTruncated
+            ? "[P0] XML-only StatementText appears incomplete/truncated by capture tool — upload full `.sql`"
+            : `XML-only StatementText (${num(stmts.reduce((a, s) => a + s.stmtText.length, 0))} chars; no separate \`.sql\` uploaded)`);
+      const paramBlocker = unknownParams.length
+        ? `[P0] ${unknownParams.length} unknown value(s): ${unknownParams.map((p) => `\`${p}\``).join(", ")} (threshold: 0 unknown)`
+        : (params.length ? `none (all ${params.length} param values present)` : "none (0 @vars referenced)");
+      const dops = stmts.map((s) => s.dop).filter((d) => d !== null && d !== "");
+      const dopBlocker = dops.length
+        ? `present (DOP=${uniqueList(dops).join("/")}; threshold: serial=1, parallel≥2)`
+        : "absent (`DegreeOfParallelism` not in XML — confirm runtime DOP)";
+      const actualBlocker = anyActual
+        ? "present (Actual Execution Plan with runtime counters)"
+        : "[P1] missing (Estimated plan only — capture Actual Execution Plan + `SET STATISTICS IO, TIME ON`)";
+      L.push(`- **SQL text:** ${sqlBlocker}`);
+      L.push(`- **Parameters:** ${paramBlocker}`);
+      L.push(`- **DOP:** ${dopBlocker}`);
+      L.push(`- **Actuals:** ${actualBlocker}`);
+
+      // ────────── 5. ## Parameters ──────────
+      L.push("", "## Parameters");
+      if (params.length) {
+        L.push("| var | type | role | value |");
+        L.push("|---|---|---|---|");
+        for (const p of params) {
+          L.push(`| \`${cell(p.name)}\` | ${cell(p.type)} | ${cell(p.role)} | ${cell(p.value)} |`);
+        }
+      } else {
+        L.push("None (0 parameters or @vars detected).");
+      }
+
+      // ────────── 6. ## Plan metadata (G4: compile threshold >= 500 ms) ──────────
+      L.push("", "## Plan metadata");
+      if (!multiStmt && stmts.length === 1) {
+        const s = stmts[0];
+        const setOptStr = s.setOpts
+          ? (s.setOpts.off.length ? `OFF: ${s.setOpts.off.join(", ")} (others ON)` : "none OFF (all ON)")
+          : "absent — confirm";
+        const memStr = formatMemGrant(s.memGrant);
+        const compBits = [
+          s.compileTime !== null ? `${s.compileTime} ms elapsed` : null,
+          s.compileCpu !== null ? `${s.compileCpu} ms CPU` : null,
+          s.compileMem !== null ? `${kbToMb(parseFloat(s.compileMem))}` : null,
+          s.cachedPlanSize !== null ? `cached ${kbToMb(parseFloat(s.cachedPlanSize))}` : null,
+        ].filter(Boolean).join(", ") || "absent — confirm";
+        L.push("| metric | value | threshold / note |");
+        L.push("|---|---|---|");
+        L.push(`| DOP | ${cell(s.dop !== null ? s.dop : "absent — confirm")} | serial=1; parallel≥2 |`);
+        L.push(`| NonParallelPlanReason | ${cell(s.nonParallel || "none")} | forces serial DOP=1 if set |`);
+        L.push(`| CE | ${cell(s.ce ? `CE ${s.ce}` : "absent — confirm")} | ≥120 new CE; 70 legacy |`);
+        L.push(`| Opt level | ${cell((s.optLevel || "absent") + (s.earlyAbort ? ` (early abort: ${s.earlyAbort})` : ""))} | early abort risks suboptimal plan |`);
+        L.push(`| Compile | ${cell(compBits)} | high compile ≥500 ms |`);
+        L.push(`| SET options | ${cell(setOptStr)} | ARITHABORT/ANSI_NULLS OFF breaks plan reuse |`);
+        L.push(`| Memory grant | ${cell(memStr)} | excessive ≥100 MB & <10% used; 0 KB = confirm actual |`);
+      } else {
+        L.push("| stmt | type | cost units | DOP | NonParallelPlanReason | CE | opt level | SET options | memory grant |");
+        L.push("|---:|---|---:|---|---|---|---|---|---|");
+        for (const s of stmts) {
+          const setOptStr = s.setOpts
+            ? (s.setOpts.off.length ? `OFF: ${s.setOpts.off.join(", ")} (others ON)` : "none OFF (all ON)")
+            : "absent — confirm";
+          L.push(
+            `| S${s.stmtIdx} | ${cell(s.stmtType)} | ${fmtCost(s.cost)} | ${cell(s.dop !== null ? s.dop : "absent — confirm")} | ` +
+            `${cell(s.nonParallel || "none")} | ${cell(s.ce ? `CE ${s.ce}` : "absent")} | ` +
+            `${cell((s.optLevel || "absent") + (s.earlyAbort ? ` (${s.earlyAbort})` : ""))} | ${cell(setOptStr)} | ${cell(formatMemGrant(s.memGrant))} |`
+          );
+        }
+      }
+
+      // ────────── 7. ## Rollup (G2: spool footnote) ──────────
+      L.push("", "## Rollup");
+      const rollupMap = new Map();
+      for (const n of allNodes) {
+        if (!n.objs.length) continue;
+        const key = baseTableOf(n.objs[0]);
+        if (!rollupMap.has(key)) {
+          rollupMap.set(key, { ops: new Set(), opIds: [], est: 0, pct: 0, execs: 0, act: 0, read: 0, lr: 0, pr: 0, cpu: 0 });
+        }
+        const r = rollupMap.get(key);
+        r.ops.add(n.phys);
+        r.opIds.push(opRef(n, multiStmt));
+        r.est += n.est;
+        r.pct += n.pct;
+        if (n.rt) {
+          r.execs += n.rt.ActualExecutions;
+          r.act += n.rt.ActualRows;
+          r.read += n.rt.ActualRowsRead;
+          r.lr += n.rt.ActualLogicalReads;
+          r.pr += n.rt.ActualPhysicalReads;
+          r.cpu += n.rt.ActualCPUms;
+        }
+      }
+      const rollupRows = Array.from(rollupMap.entries()).sort((a, b) => (b[1].lr - a[1].lr) || (b[1].pct - a[1].pct));
+      if (rollupRows.length) {
+        if (anyActual) {
+          L.push("| object | ops | Σ est rows | op #s | cost% | execs | Σ act rows | Σ read rows | LR pg | PR pg | CPU ms |");
+          L.push("|---|---|---:|---|---:|---:|---:|---:|---:|---:|---:|");
+          for (const [obj, r] of rollupRows) {
+            L.push(
+              `| \`${cell(obj)}\` | ${cell(Array.from(r.ops).sort().join(", "))} | ${num(r.est)} | ${cell(r.opIds.join(", "))} | ` +
+              `${Math.round(r.pct)}% | ${num(r.execs)} | ${num(r.act)} | ${num(r.read)} | ${num(r.lr)} | ${num(r.pr)} | ${num(r.cpu)} |`
+            );
+          }
+        } else {
+          L.push("| object | ops | Σ est rows | op #s | cost% |");
+          L.push("|---|---|---:|---|---:|");
+          for (const [obj, r] of rollupRows) {
+            L.push(
+              `| \`${cell(obj)}\` | ${cell(Array.from(r.ops).sort().join(", "))} | ${num(r.est)} | ${cell(r.opIds.join(", "))} | ${Math.round(r.pct)}% |`
+            );
+          }
+        }
+        if (meta.hasSpool) {
+          L.push("_Note: Σ est rows inside a spool = per-iteration, not global._");
+        }
+      } else {
+        L.push("None (0 table/index objects referenced).");
+      }
+
+      // ────────── 8. ## Warnings ──────────
+      L.push("", "## Warnings");
+      if (warnRows.length) {
+        L.push("| source | warning | consequence |");
+        L.push("|---|---|---|");
+        for (const w of warnRows) {
+          L.push(`| ${cell(w.src)} | ${cell(w.warn)} | ${cell(w.cons)} |`);
+        }
+      } else {
+        L.push("None (0 plan or operator warnings).");
+      }
+
+      // ────────── 9. ## Negative info (G3: 1-line StatsUsage pointer, NO duplicate table) ──────────
+      L.push("", "## Negative info");
+      const allMI = stmts.flatMap((s) => s.missingIndexes.map((m) => (multiStmt ? `S${s.stmtIdx}: ${m}` : m)));
+      const allWaits = stmts.flatMap((s) => (s.waits || []).map((w) => `${w.type} ${num(w.ms)} ms×${num(w.count)}`));
+      const hasWaits = stmts.some((s) => s.waits !== null);
+
+      L.push("| XML section | status | detail |");
+      L.push("|---|---|---|");
+      L.push(
+        `| MissingIndexes | ${allMI.length ? `present (${allMI.length})` : "absent"} | ` +
+        `${allMI.length ? cell(allMI.join("; ")) : "none suggested (threshold: impact ≥20%)"} |`
+      );
+      L.push(
+        `| StatsUsage | ${hasSU ? `${allStats.length} total (${flaggedStats.length} flagged) — see Appendix` : "absent"} | ` +
+        `${hasSU ? "threshold: mod >500 or samp <20%" : "absent (no OptimizerStatsUsage in XML)"} |`
+      );
+      L.push(
+        `| WaitStats | ${hasWaits ? `present (${allWaits.length})` : (anyActual ? "absent" : "n/a — estimated")} | ` +
+        `${hasWaits ? (allWaits.length ? cell(allWaits.slice(0, 8).join(", ")) : "0 ms recorded") : (anyActual ? "no WaitStats in XML" : "n/a — estimated plan")} |`
+      );
+      L.push(
+        `| QueryTimeStats | ${hasTime ? "present" : (anyActual ? "absent" : "n/a — estimated")} | ` +
+        `${hasTime ? `CPU ${num(totalCpu)} ms, Elapsed ${num(totalEla)} ms (threshold ≥1,000 ms)` : (anyActual ? "no QueryTimeStats in XML" : "n/a — estimated plan")} |`
+      );
+
+      // ────────── 10. ## Appendix: Operator tree ──────────
+      L.push("", "## Appendix: Operator tree");
+      if (anyActual) {
+        L.push("| #op | parent | depth | operator | object | flags | est rows | act rows | execs | read rows | LR pg | PR pg | CPU ms | Ela ms | cost% | seek / predicates / warnings |");
+        L.push("|---|---|---:|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|");
+      } else {
+        L.push("| #op | parent | depth | operator | object | flags | est rows | cost% | seek / predicates / warnings |");
+        L.push("|---|---|---:|---|---|---|---:|---:|---|");
+      }
+      for (const n of allNodes) {
+        const ref = opRef(n, multiStmt);
+        const par = n.parentId !== null ? (multiStmt ? `S${n.stmtIdx}#${n.parentId}` : `#${n.parentId}`) : "-";
+        const titleOp = n.phys + (n.logical && n.logical !== n.phys ? ` (${n.logical})` : "");
+        const objStr = n.objs.length ? `\`${n.objs.join("; ")}\`` : "-";
+        const flagBits = n.extra.slice();
+        if (n.parallel) flagBits.push("∥");
+        if (n.spoolType) flagBits.push(`spool:${n.spoolType}`);
+        if (n.rt && (n.rt.ActualRebinds > 1 || n.rt.ActualRewinds > 1)) {
+          flagBits.push(`reb ${num(n.rt.ActualRebinds)}/rew ${num(n.rt.ActualRewinds)}`);
+        }
+        const detailBits = [];
+        if (n.seek.length) detailBits.push("seek: " + n.seek.join(" ; "));
+        for (const pr of n.preds) detailBits.push(pr);
+        if (n.warns.length) detailBits.push("⚠ " + n.warns.join(", "));
+        const detailStr = detailBits.length ? detailBits.join(" ; ") : "-";
+        const costStr = `${Math.round(n.pct)}%`;
+
+        if (anyActual) {
+          const rt = n.rt;
+          L.push(
+            `| ${cell(ref)} | ${cell(par)} | ${n.depth} | ${cell(titleOp)} | ${cell(objStr)} | ${cell(flagBits.join(",") || "-")} | ` +
+            `${num(n.est)} | ${rt ? num(rt.ActualRows) : "-"} | ${rt ? num(rt.ActualExecutions) : "-"} | ` +
+            `${rt ? num(rt.ActualRowsRead) : "-"} | ${rt ? num(rt.ActualLogicalReads) : "-"} | ${rt ? num(rt.ActualPhysicalReads) : "-"} | ` +
+            `${rt ? num(rt.ActualCPUms) : "-"} | ${rt ? num(rt.ela) : "-"} | ${costStr} | ${cell(detailStr)} |`
+          );
+        } else {
+          L.push(
+            `| ${cell(ref)} | ${cell(par)} | ${n.depth} | ${cell(titleOp)} | ${cell(objStr)} | ${cell(flagBits.join(",") || "-")} | ` +
+            `${num(n.est)} | ${costStr} | ${cell(detailStr)} |`
+          );
+        }
+      }
+
+      // ────────── Appendix: StatsUsage (G3: appears ONCE, flagged only + omitted footer) ──────────
+      if (hasSU && allStats.length) {
+        L.push("", `## Appendix: StatsUsage — ${allStats.length} total (${flaggedStats.length} flagged)`);
+        if (flaggedStats.length) {
+          L.push("| object | stat | mod (>500) | samp% (<20%) | last update |");
+          L.push("|---|---|---:|---:|---|");
+          for (const u of flaggedStats) {
+            const modStr = u.modCount !== null ? num(u.modCount) : "-";
+            const sampStr = u.samplingPct !== null ? `${u.samplingPct.toFixed(1)}%` : "-";
+            L.push(`| \`${cell(u.obj)}\` | \`${cell(u.stat)}\` | ${modStr} | ${sampStr} | ${cell(u.lastUpdate)} |`);
+          }
+          if (healthyStatsCount > 0) {
+            L.push(`_${healthyStatsCount} healthy stat${healthyStatsCount === 1 ? "" : "s"} omitted (mod ≤500 and samp ≥20%)._`);
+          }
+        } else {
+          L.push(`_${healthyStatsCount} healthy stat${healthyStatsCount === 1 ? "" : "s"} omitted (mod ≤500 and samp ≥20%)._`);
+        }
+      }
+
+      // ────────── Appendix: SQL Source (full, never truncated) ──────────
+      if (sqlInfo) {
+        L.push("", `## Appendix: SQL Source (\`${state.sql.name}\`)`);
+        L.push(
+          `- **Profile:** ${sqlInfo.lines} lines | ${num(sqlInfo.chars)} chars` +
+          (sqlInfo.batches > 1 ? ` | ${sqlInfo.batches} batches` : "") +
+          (sqlInfo.ctes.length ? ` | CTEs (${sqlInfo.ctes.length}): ${sqlInfo.ctes.join(", ")}` : "") +
+          (sqlInfo.tempTables.length ? ` | temp: ${sqlInfo.tempTables.join(", ")}` : "") +
+          (sqlInfo.tableVars.length ? ` | table vars: ${sqlInfo.tableVars.join(", ")}` : "") +
+          (sqlInfo.signals.length ? ` | patterns: ${sqlInfo.signals.join(", ")}` : "")
+        );
+        L.push("", "```sql", sqlInfo.cleaned, "```");
+      }
+      if (!sqlInfo || keepPlanSql) {
+        L.push("", "## Appendix: XML StatementText");
+        for (const s of stmts) {
+          if (multiStmt) L.push(`### Statement ${s.stmtIdx} (${s.stmtType})`);
+          L.push("```sql", s.stmtText, "```");
+        }
+      }
+
+      const rawOut = state.fmt === "yaml"
+        ? buildYamlPacket({
+            title,
+            inputsRaw: [state.sql ? state.sql.name : null, state.xml ? state.xml.name : null].filter(Boolean),
+            plan, planType, stmts, multiStmt, anyActual,
+            totalCost, ctfpMult, totalLr, totalPr, totalCpu, totalEla, hasTime,
+            allNodes, topHot, verdictLine, hypothesisText, findings, meta,
+            blockers: { sql: sqlBlocker, params: paramBlocker, dop: dopBlocker, actuals: actualBlocker },
+            params, rollupRows, warnRows,
+            allMI, allWaits, hasWaits, hasSU, allStats, flaggedStats, healthyStatsCount,
+            sqlInfo, keepPlanSql,
+          })
+        : L.join("\n").trim() + "\n";
+
+      const red = redactDbNames(rawOut, state.sql ? state.sql.text : "", state.xml ? state.xml.text : "", redactOn);
+
+      // Run v4.1 Trust, Evidence, Parity & Dedup Gate (Markdown mode)
+      const allSqlVars = uniqueList([
+        ...(sqlInfo ? sqlInfo.referencedVars : []),
+        ...stmts.flatMap((s) => extractSqlVars(s.stmtText)),
+      ]).filter((v) => !(sqlInfo && sqlInfo.tableVars.some((tv) => tv.toLowerCase() === v.toLowerCase())));
+      const gateErrs = state.fmt === "md"
+        ? verifyV41Invariants(red.md, allSqlVars, findings, verdictLine, meta)
+        : [];
+
+      const alerts = [];
+      if (gateErrs.length) alerts.push("v4.1 Gate warning: " + gateErrs.join(" | "));
+      if (red.collision) alerts.push("Redaction note: shared 3-char prefix: " + red.collision);
+      if (alerts.length) showAlert(alerts.join(" — "), gateErrs.length ? "err" : "warn");
+
+      applyRenderedMd(red.md, firedCount);
+    } catch (e) {
+      showAlert(e.message || String(e), "err");
+    }
+  }
+
+  function applyRenderedMd(md, findingsCount) {
+    const isYaml = state.fmt === "yaml";
+    state.md = md;
+    document.getElementById("rawOut").value = state.md;
+    document.getElementById("previewOut").innerHTML = isYaml
+      ? `<pre><code>${escHtml(state.md)}</code></pre>`
+      : renderMarkdown(state.md);
+    document.getElementById("btnCopy").disabled = false;
+    document.getElementById("btnDownload").disabled = false;
+    document.getElementById("btnCopy").textContent = isYaml ? "Copy YAML" : "Copy Markdown";
+    document.getElementById("btnDownload").textContent = isYaml ? "Download .yaml" : "Download .md";
+    document.getElementById("tabRaw").textContent = isYaml ? "Raw YAML" : "Raw Markdown";
+
+    const inBytes = (state.sql ? state.sql.bytes : 0) + (state.xml ? state.xml.bytes : 0);
+    const outBytes = new TextEncoder().encode(state.md).length;
+    const estTok = Math.ceil(state.md.length / 4);
+    const pctSaved = inBytes > 0 ? Math.max(0, ((inBytes - outBytes) / inBytes) * 100).toFixed(1) : "0";
+    const lines = state.md.split("\n").length;
+    document.getElementById("statsBar").innerHTML =
+      `<span>Input: <strong>${formatBytes(inBytes)}</strong></span>` +
+      `<span>Output: <strong>${formatBytes(outBytes)}</strong> (${lines} lines, ~${num(estTok)} tok)</span>` +
+      (inBytes > outBytes ? `<span>Reduced: <strong>${pctSaved}%</strong></span>` : "") +
+      `<span>Findings: <strong>${findingsCount} fired</strong></span>`;
+  }
+
+  // ───────────────────────── Lightweight Offline Markdown Previewer ─────────────────────────
+  function escHtml(s) {
+    return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  }
+
+  function inlineMd(s) {
+    const codeSpans = [];
+    let out = escHtml(s).replace(/`([^`]+)`/g, (_, c) => {
+      codeSpans.push(`<code>${c}</code>`);
+      return `\x00CODE${codeSpans.length - 1}\x00`;
+    });
+    out = out.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+    out = out.replace(/\*([^*]+)\*/g, "<em>$1</em>");
+    out = out.replace(/(^|\s)_([^_]+)_(?=$|\s|[.,;:])/g, "$1<em>$2</em>");
+    out = out.replace(/\x00CODE(\d+)\x00/g, (_, idx) => codeSpans[Number(idx)]);
+    return out;
+  }
+
+  function splitTableRow(line) {
+    const inner = line.trim().replace(/^\|/, "").replace(/\|$/, "");
+    const cells = [];
+    let cur = "";
+    for (let i = 0; i < inner.length; i++) {
+      if (inner[i] === "\\" && inner[i + 1] === "|") {
+        cur += "|";
+        i++;
+      } else if (inner[i] === "|") {
+        cells.push(cur.trim());
+        cur = "";
+      } else {
+        cur += inner[i];
+      }
+    }
+    cells.push(cur.trim());
+    return cells;
+  }
+
+  function renderMarkdown(md) {
+    const lines = md.split("\n");
+    const html = [];
+    let i = 0;
+    while (i < lines.length) {
+      const ln = lines[i];
+      if (ln.startsWith("```")) {
+        const code = [];
+        i++;
+        while (i < lines.length && !lines[i].startsWith("```")) {
+          code.push(escHtml(lines[i]));
+          i++;
+        }
+        html.push(`<pre><code>${code.join("\n")}</code></pre>`);
+        i++;
+        continue;
+      }
+      if (/^---+$/.test(ln.trim())) {
+        html.push("<hr>");
+        i++;
+        continue;
+      }
+      const hm = ln.match(/^(#{1,3})\s+(.*)$/);
+      if (hm) {
+        const lvl = hm[1].length;
+        html.push(`<h${lvl}>${inlineMd(hm[2])}</h${lvl}>`);
+        i++;
+        continue;
+      }
+      if (ln.startsWith("> ")) {
+        html.push(`<blockquote>${inlineMd(ln.slice(2))}</blockquote>`);
+        i++;
+        continue;
+      }
+      if (ln.startsWith("|") && i + 1 < lines.length && /^\|[\s:-]+\|/.test(lines[i + 1])) {
+        const heads = splitTableRow(ln).map((c) => `<th>${inlineMd(c)}</th>`).join("");
+        i += 2;
+        const rows = [];
+        while (i < lines.length && lines[i].startsWith("|")) {
+          const cells = splitTableRow(lines[i]).map((c) => `<td>${inlineMd(c)}</td>`).join("");
+          rows.push(`<tr>${cells}</tr>`);
+          i++;
+        }
+        html.push(`<table><thead><tr>${heads}</tr></thead><tbody>${rows.join("")}</tbody></table>`);
+        continue;
+      }
+      if (/^\s*-\s+/.test(ln)) {
+        const items = [];
+        while (i < lines.length && /^\s*-\s+/.test(lines[i])) {
+          const indent = lines[i].match(/^(\s*)/)[1].length;
+          const txt = lines[i].replace(/^\s*-\s+/, "");
+          items.push(`<li style="margin-left:${indent * 8}px">${inlineMd(txt)}</li>`);
+          i++;
+        }
+        html.push(`<ul>${items.join("")}</ul>`);
+        continue;
+      }
+      if (ln.trim()) {
+        html.push(`<p>${inlineMd(ln)}</p>`);
+      }
+      i++;
+    }
+    return html.join("\n");
+  }
+
+  // ───────────────────────── UI Helpers ─────────────────────────
+  function showAlert(msg, kind = "err") {
+    const box = document.getElementById("alertBox");
+    box.textContent = msg;
+    box.className = `alert show ${kind}`;
+  }
+
+  function clearAlert() {
+    const box = document.getElementById("alertBox");
+    box.className = "alert";
+    box.textContent = "";
+  }
+
+  function updateSlotUI(kind) {
+    const slot = document.getElementById(kind + "Slot");
+    const meta = document.getElementById(kind + "Meta");
+    const clr = document.getElementById(kind + "Clear");
+    const item = state[kind];
+    if (item) {
+      slot.classList.add("loaded");
+      meta.textContent = `Loaded: ${item.name} (${formatBytes(item.bytes)})`;
+      clr.style.display = "inline-block";
+    } else {
+      slot.classList.remove("loaded");
+      meta.textContent = kind === "sql"
+        ? "Optional — tip: you can drop both .sql and .xml/.sqlplan together"
+        : "Supports Actual & Estimated plans (UTF-8 / UTF-16 SSMS default)";
+      clr.style.display = "none";
+    }
+  }
+
+  function classifyFile(file, preferredSlot) {
+    const name = file.name.toLowerCase();
+    if (name.endsWith(".sql")) return "sql";
+    if (name.endsWith(".sqlplan") || name.endsWith(".xml")) return "xml";
+    return preferredSlot;
+  }
+
+  async function loadFiles(fileList, preferredSlot) {
+    if (!fileList || !fileList.length) return;
+    for (const file of Array.from(fileList)) {
+      const target = classifyFile(file, preferredSlot);
+      const buf = await file.arrayBuffer();
+      const text = decodeBuffer(buf);
+      state[target] = { name: file.name, text, bytes: buf.byteLength };
+      updateSlotUI(target);
+      const pasteEl = document.getElementById(target + "Paste");
+      pasteEl.classList.remove("open");
+      pasteEl.value = "";
+    }
+    buildOutput();
+  }
+
+  function wireSlot(kind) {
+    const slot = document.getElementById(kind + "Slot");
+    const drop = document.getElementById(kind + "Drop");
+    const input = document.getElementById(kind + "Input");
+    const clearBtn = document.getElementById(kind + "Clear");
+    const pasteBtn = document.getElementById(kind + "PasteToggle");
+    const pasteBox = document.getElementById(kind + "Paste");
+
+    drop.addEventListener("click", () => input.click());
+    input.addEventListener("change", (e) => {
+      loadFiles(e.target.files, kind);
+      input.value = "";
+    });
+
+    ["dragenter", "dragover"].forEach((ev) => {
+      slot.addEventListener(ev, (e) => {
+        e.preventDefault();
+        slot.classList.add("dragover");
+      });
+    });
+    ["dragleave", "drop"].forEach((ev) => {
+      slot.addEventListener(ev, (e) => {
+        e.preventDefault();
+        slot.classList.remove("dragover");
+      });
+    });
+    slot.addEventListener("drop", (e) => {
+      loadFiles(e.dataTransfer.files, kind);
+    });
+
+    clearBtn.addEventListener("click", () => {
+      state[kind] = null;
+      pasteBox.value = "";
+      pasteBox.classList.remove("open");
+      updateSlotUI(kind);
+      buildOutput();
+    });
+
+    pasteBtn.addEventListener("click", () => {
+      pasteBox.classList.toggle("open");
+      if (pasteBox.classList.contains("open")) pasteBox.focus();
+    });
+
+    let timer = null;
+    pasteBox.addEventListener("input", () => {
+      clearTimeout(timer);
+      timer = setTimeout(() => {
+        const val = pasteBox.value;
+        if (val.trim()) {
+          state[kind] = {
+            name: kind === "sql" ? "pasted_query.sql" : "pasted_plan.sqlplan",
+            text: val,
+            bytes: new TextEncoder().encode(val).length
+          };
+        } else {
+          state[kind] = null;
+        }
+        updateSlotUI(kind);
+        buildOutput();
+      }, 250);
+    });
+  }
+
+  // Wire everything up
+  wireSlot("sql");
+  wireSlot("xml");
+
+  for (const id of ["fmtMd", "fmtYaml"]) {
+    document.getElementById(id).addEventListener("click", (e) => {
+      const next = e.currentTarget.dataset.fmt;
+      if (state.fmt === next) return;
+      state.fmt = next;
+      document.getElementById("fmtMd").classList.toggle("active", next === "md");
+      document.getElementById("fmtYaml").classList.toggle("active", next === "yaml");
+      buildOutput();
+    });
+  }
+
+  document.getElementById("optRedactDb").addEventListener("change", buildOutput);
+  document.getElementById("optKeepPlanSql").addEventListener("change", buildOutput);
+
+  document.getElementById("btnClearAll").addEventListener("click", () => {
+    state.sql = null;
+    state.xml = null;
+    for (const k of ["sql", "xml"]) {
+      const pb = document.getElementById(k + "Paste");
+      pb.value = "";
+      pb.classList.remove("open");
+      updateSlotUI(k);
+    }
+    buildOutput();
+  });
+
+  document.getElementById("btnCopy").addEventListener("click", async () => {
+    if (!state.md) return;
+    const btn = document.getElementById("btnCopy");
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        await navigator.clipboard.writeText(state.md);
+      } else {
+        throw new Error("fallback");
+      }
+    } catch (_) {
+      const ta = document.getElementById("rawOut");
+      ta.select();
+      document.execCommand("copy");
+    }
+    const orig = btn.textContent;
+    btn.textContent = "✓ Copied";
+    setTimeout(() => { btn.textContent = orig; }, 1400);
+  });
+
+  document.getElementById("btnDownload").addEventListener("click", () => {
+    if (!state.md) return;
+    const mime = state.fmt === "yaml" ? "text/yaml;charset=utf-8" : "text/markdown;charset=utf-8";
+    const blob = new Blob([state.md], { type: mime });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = state.outName;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  });
+
+  document.getElementById("tabRaw").addEventListener("click", () => {
+    document.getElementById("tabRaw").classList.add("active");
+    document.getElementById("tabPreview").classList.remove("active");
+    document.getElementById("rawOut").style.display = "block";
+    document.getElementById("previewOut").style.display = "none";
+  });
+
+  document.getElementById("tabPreview").addEventListener("click", () => {
+    document.getElementById("tabPreview").classList.add("active");
+    document.getElementById("tabRaw").classList.remove("active");
+    document.getElementById("rawOut").style.display = "none";
+    document.getElementById("previewOut").style.display = "block";
+  });
+
+  // Allow dropping both files anywhere on the page
+  document.addEventListener("dragover", (e) => e.preventDefault());
+  document.addEventListener("drop", (e) => {
+    if (!e.target.closest(".slot")) {
+      e.preventDefault();
+      loadFiles(e.dataTransfer.files, "xml");
+    }
+  });
+})();
+</script>
