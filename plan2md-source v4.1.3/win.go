@@ -3,6 +3,9 @@
 package main
 
 import (
+	"os"
+	"runtime"
+	"unicode/utf16"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -23,6 +26,8 @@ var (
 	shcore   = windows.NewLazySystemDLL("shcore.dll")
 	dwmapi   = windows.NewLazySystemDLL("dwmapi.dll")
 	kernel32 = windows.NewLazySystemDLL("kernel32.dll")
+	comdlg32 = windows.NewLazySystemDLL("comdlg32.dll")
+	ole32    = windows.NewLazySystemDLL("ole32.dll")
 
 	pSetProcessDpiAwarenessContext = user32.NewProc("SetProcessDpiAwarenessContext")
 	pGetThreadDpiAwarenessContext  = user32.NewProc("GetThreadDpiAwarenessContext")
@@ -42,6 +47,9 @@ var (
 	pCallWindowProcW               = user32.NewProc("CallWindowProcW")
 	pMessageBoxW                   = user32.NewProc("MessageBoxW")
 	pDwmSetWindowAttribute         = dwmapi.NewProc("DwmSetWindowAttribute")
+	pGetSaveFileNameW = comdlg32.NewProc("GetSaveFileNameW")
+	pCoInitializeEx   = ole32.NewProc("CoInitializeEx")
+	pCoUninitialize   = ole32.NewProc("CoUninitialize")
 )
 
 const (
@@ -271,4 +279,91 @@ func fatalBox(msg string) {
 	t, _ := windows.UTF16PtrFromString(appTitle)
 	m, _ := windows.UTF16PtrFromString(msg)
 	pMessageBoxW.Call(0, uintptr(unsafe.Pointer(m)), uintptr(unsafe.Pointer(t)), 0x10) // MB_ICONERROR
+}
+
+// ---------------------------------------------------------------- native Save As dialog
+
+const (
+	ofnOverwritePrompt = 0x00000002
+	ofnNoChangeDir     = 0x00000008
+	ofnPathMustExist   = 0x00000800
+	ofnExplorer        = 0x00080000
+)
+
+type openFileNameW struct {
+	lStructSize       uint32
+	hwndOwner         uintptr
+	hInstance         uintptr
+	lpstrFilter       *uint16
+	lpstrCustomFilter *uint16
+	nMaxCustFilter    uint32
+	nFilterIndex      uint32
+	lpstrFile         *uint16
+	nMaxFile          uint32
+	lpstrFileTitle    *uint16
+	nMaxFileTitle     uint32
+	lpstrInitialDir   *uint16
+	lpstrTitle        *uint16
+	flags             uint32
+	nFileOffset       uint16
+	nFileExtension    uint16
+	lpstrDefExt       *uint16
+	lCustData         uintptr
+	lpfnHook          uintptr
+	lpTemplateName    *uint16
+	pvReserved        uintptr
+	dwReserved        uint32
+	flagsEx           uint32
+}
+
+// saveFileDialog opens the native Windows "Save As" dialog and writes content to the chosen path.
+// Returns "" (nil error) if the user cancels.
+func saveFileDialog(hwnd uintptr, defaultName, content, fmtKind string) (string, error) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	hr, _, _ := pCoInitializeEx.Call(0, 0x2) // COINIT_APARTMENTTHREADED
+	if hr == 0 || hr == 1 {
+		defer pCoUninitialize.Call()
+	}
+
+	var filterStr, defExt string
+	if fmtKind == "yaml" {
+		filterStr = "YAML (*.yaml;*.yml)\x00*.yaml;*.yml\x00All Files (*.*)\x00*.*\x00\x00"
+		defExt = "yaml"
+	} else {
+		filterStr = "Markdown (*.md)\x00*.md\x00All Files (*.*)\x00*.*\x00\x00"
+		defExt = "md"
+	}
+
+	filter := utf16.Encode([]rune(filterStr))
+	defExtPtr, _ := windows.UTF16PtrFromString(defExt)
+	titlePtr, _ := windows.UTF16PtrFromString("Save Tuning Packet")
+
+	buf := make([]uint16, 4096)
+	if def := utf16.Encode([]rune(defaultName)); len(def) < len(buf) {
+		copy(buf, def)
+	}
+
+	ofn := openFileNameW{
+		lStructSize: uint32(unsafe.Sizeof(openFileNameW{})),
+		hwndOwner:   hwnd,
+		lpstrFilter: &filter[0],
+		nFilterIndex: 1,
+		lpstrFile:   &buf[0],
+		nMaxFile:    uint32(len(buf)),
+		lpstrTitle:  titlePtr,
+		flags:       ofnOverwritePrompt | ofnPathMustExist | ofnNoChangeDir | ofnExplorer,
+		lpstrDefExt: defExtPtr,
+	}
+
+	r, _, _ := pGetSaveFileNameW.Call(uintptr(unsafe.Pointer(&ofn)))
+	if r == 0 {
+		return "", nil // user canceled
+	}
+
+	path := windows.UTF16ToString(buf)
+	if err := os.WriteFile(path, []byte(content), 0644); err != nil {
+		return "", err
+	}
+	return path, nil
 }

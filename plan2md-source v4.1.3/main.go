@@ -54,6 +54,10 @@ func main() {
 	applyTitleBarTheme(hwnd) // light caption/border (Windows 11); ignored elsewhere
 	hookWindow(hwnd)         // WM_DPICHANGED + DPI/work-area aware min size
 
+	_ = w.Bind("nativeSaveFile", func(defaultName, content, fmtKind string) (string, error) {
+		return saveFileDialog(hwnd, defaultName, content, fmtKind)
+	})
+
 	w.SetHtml(indexHTML)
 	w.Run()
 }

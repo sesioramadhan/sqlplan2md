@@ -2,19 +2,23 @@
 1 24 "plan2md.manifest"
 
 1 VERSIONINFO
-FILEVERSION 1,1,0,0
-PRODUCTVERSION 1,1,0,0
-FILEOS 0x4
+FILEVERSION 4,1,4,0
+PRODUCTVERSION 4,1,4,0
+FILEOS 0x40004
 FILETYPE 0x1
 BEGIN
   BLOCK "StringFileInfo"
   BEGIN
     BLOCK "040904B0"
     BEGIN
-      VALUE "ProductName", "plan2md"
-      VALUE "FileDescription", "plan2md - SQL + execution plan to Markdown"
-      VALUE "FileVersion", "1.1.0.0"
+      VALUE "CompanyName", "Sesio Ramadhan"
+      VALUE "FileDescription", "plan2md - Offline SQL + Execution Plan to Markdown/YAML"
+      VALUE "FileVersion", "4.1.4.0"
+      VALUE "InternalName", "plan2md"
+      VALUE "LegalCopyright", "Copyright (c) 2026 Sesio Ramadhan"
       VALUE "OriginalFilename", "plan2md.exe"
+      VALUE "ProductName", "plan2md"
+      VALUE "ProductVersion", "4.1.4"
     END
   END
   BLOCK "VarFileInfo"
