@@ -3,6 +3,9 @@
 **Combine a `.sql` query and SQL Server `.sqlplan` / `.xml` execution plan into one concise, offline tuning packet.**
 
 ![plan2md UI](screenshot-light.png)
+![plan2md UI](screenshot-light_2.png)
+![plan2md UI](screenshot-light_3.png)
+![plan2md UI](screenshot-light_4.png)
 
 ## Why I Built This
 Raw SQL Server execution plans are noisy XML files—often 200+ KB for a single query. Pasting raw XML straight into an LLM burns thousands of tokens, buries the actual bottleneck, and risks leaking proprietary database or schema names to external cloud services.
