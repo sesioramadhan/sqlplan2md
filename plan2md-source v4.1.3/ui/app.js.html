@@ -2824,9 +2824,49 @@ function warningConsequence(kind, f6bSet) {
     setTimeout(() => { btn.textContent = orig; }, 1400);
   });
 
-  document.getElementById("btnDownload").addEventListener("click", () => {
+document.getElementById("btnDownload").addEventListener("click", async () => {
     if (!state.md) return;
-    const mime = state.fmt === "yaml" ? "text/yaml;charset=utf-8" : "text/markdown;charset=utf-8";
+    const btn = document.getElementById("btnDownload");
+    const isYaml = state.fmt === "yaml";
+    const flashSaved = () => {
+      const orig = btn.textContent;
+      btn.textContent = "✓ Saved";
+      setTimeout(() => { btn.textContent = orig; }, 1400);
+    };
+
+    // 1. Desktop exe: native Windows "Save As" dialog via Go WebView2 binding
+    if (typeof window.nativeSaveFile === "function") {
+      try {
+        const savedPath = await window.nativeSaveFile(state.outName, state.md, state.fmt);
+        if (savedPath) flashSaved();
+      } catch (err) {
+        showAlert("Save failed: " + (err && err.message ? err.message : String(err)), "err");
+      }
+      return;
+    }
+
+    // 2. Standalone browser (https / localhost): File System Access API
+    if (typeof window.showSaveFilePicker === "function") {
+      try {
+        const handle = await window.showSaveFilePicker({
+          suggestedName: state.outName,
+          types: [isYaml
+            ? { description: "YAML file", accept: { "text/yaml": [".yaml", ".yml"] } }
+            : { description: "Markdown file", accept: { "text/markdown": [".md"] } }
+          ],
+        });
+        const writable = await handle.createWritable();
+        await writable.write(state.md);
+        await writable.close();
+        flashSaved();
+        return;
+      } catch (err) {
+        if (err && err.name === "AbortError") return; // user canceled
+      }
+    }
+
+    // 3. Fallback: standard browser Blob download
+    const mime = isYaml ? "text/yaml;charset=utf-8" : "text/markdown;charset=utf-8";
     const blob = new Blob([state.md], { type: mime });
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
