@@ -1,4 +1,4 @@
-# plan2md (GenAlpha UI)
+# plan2md 
 
 Go host (jchv/go-webview2, same pinned versions as the original build) + one embedded HTML page.
 The SQL / ShowPlan parsing JavaScript is unchanged from the original exe.
