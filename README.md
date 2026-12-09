@@ -27,7 +27,7 @@ Raw SQL Server execution plans are noisy XML files—often 200+ KB for a single 
 - 📄 **Flexible Input:** Drag-and-drop `.sql` and `.sqlplan`/`.xml` files (supports both Actual and Estimated plans in UTF-8 or SSMS default UTF-16).
 
 ## Quick Start
-1. Download the latest `plan2md.exe` from the [**Releases**](https://github.com/sesioramadhan/plan2md/releases) page.
+1. Download the latest `plan2md.exe` from the [**Releases**](https://github.com/sesioramadhan/sqlplan2md/releases) page.
 2. Export your Estimated or Actual Execution Plan from SSMS (`Save Execution Plan As...` → `.sqlplan`).
 3. Drop your `.sql` and `.sqlplan` files into **plan2md** (or paste the text directly).
 4. Toggle **Markdown (Human)** or **YAML (LLM)** and copy or download your tuning packet.
